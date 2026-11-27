@@ -21,6 +21,10 @@ import java.util.List;
 public final class RemoteAccount {
     public static final String DEFAULT_SERVER = "https://dsh.r2049.cn";
 
+    public interface TokenListener {
+        void onTokensUpdated(RemoteAccount account);
+    }
+
     private final String serverUrl;
     private String accessToken;
     private String refreshToken;
@@ -28,9 +32,14 @@ public final class RemoteAccount {
     private long refreshTokenExpiresAt;
     private String deviceId;
     private String account;
+    private volatile TokenListener tokenListener;
 
     public RemoteAccount(String serverUrl) {
         this.serverUrl = normalize(serverUrl);
+    }
+
+    public void setTokenListener(TokenListener listener) {
+        this.tokenListener = listener;
     }
 
     public String serverUrl() {
@@ -77,7 +86,7 @@ public final class RemoteAccount {
     }
 
     /** 令牌快过期时自动刷新；返回可用 access token。 */
-    public String ensureAccessToken() throws Exception {
+    public synchronized String ensureAccessToken() throws Exception {
         if (accessToken == null || accessToken.isEmpty()) throw new IOException("尚未登录远程账号");
         // 提前 60 秒刷新，避免请求途中过期。
         if (System.currentTimeMillis() > accessTokenExpiresAt - 60_000L) refresh();
@@ -85,7 +94,7 @@ public final class RemoteAccount {
     }
 
     /** 用 refresh token 换新的一对令牌（服务端会轮换 refresh token）。 */
-    public void refresh() throws Exception {
+    public synchronized void refresh() throws Exception {
         if (refreshToken == null || refreshToken.isEmpty()) throw new IOException("登录已过期，请重新登录");
         JSONObject body = new JSONObject();
         body.put("deviceId", deviceId);
@@ -125,10 +134,10 @@ public final class RemoteAccount {
         JSONObject body = new JSONObject();
         body.put("v", 1);
         body.put("device", device);
-        JSONObject response = post("/api/v1/devices/register-owned-role", body, currentDeviceAccessToken);
-        applyTokenResponse(response);
         this.localPrivateKey = privateKey;
         this.localPublicKey = Bytes.b64u(publicKey);
+        JSONObject response = post("/api/v1/devices/register-owned-role", body, currentDeviceAccessToken);
+        applyTokenResponse(response);
     }
 
     /** 用账号 token 注册本机为 Client。 */
@@ -151,10 +160,10 @@ public final class RemoteAccount {
         JSONObject body = new JSONObject();
         body.put("v", 1);
         body.put("device", device);
-        JSONObject response = post("/api/v1/devices/register", body, accountToken);
-        applyTokenResponse(response);
         this.localPrivateKey = privateKey;
         this.localPublicKey = Bytes.b64u(publicKey);
+        JSONObject response = post("/api/v1/devices/register", body, accountToken);
+        applyTokenResponse(response);
     }
 
     private byte[] localPrivateKey;
@@ -220,6 +229,8 @@ public final class RemoteAccount {
         refreshToken = refresh;
         accessTokenExpiresAt = response.optLong("accessTokenExpiresAt", 0L);
         refreshTokenExpiresAt = response.optLong("refreshTokenExpiresAt", 0L);
+        TokenListener listener = tokenListener;
+        if (listener != null) listener.onTokensUpdated(this);
     }
 
     // ===== HTTP =====

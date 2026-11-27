@@ -164,23 +164,24 @@ public final class WebSocketClient {
     private void readLoop() {
         int closeCode = 1006;
         String closeReason = "";
+        int fragmentOpcode = 0;
+        ByteArrayOutputStream fragmentBuffer = null;
         try {
             while (!closed) {
                 int b0 = in.read();
                 if (b0 < 0) break;
-                int b1 = in.read();
-                if (b1 < 0) break;
+                int b1 = readByte();
                 boolean fin = (b0 & 0x80) != 0;
                 int opcode = b0 & 0x0f;
                 boolean masked = (b1 & 0x80) != 0;
                 long length = b1 & 0x7f;
                 if (length == 126) {
-                    length = ((in.read() & 0xff) << 8) | (in.read() & 0xff);
+                    length = ((readByte() & 0xff) << 8) | (readByte() & 0xff);
                 } else if (length == 127) {
                     length = 0;
-                    for (int i = 0; i < 8; i++) length = (length << 8) | (in.read() & 0xff);
+                    for (int i = 0; i < 8; i++) length = (length << 8) | (readByte() & 0xff);
                 }
-                if (length > 16L * 1024 * 1024) throw new IOException("WebSocket 帧过大：" + length);
+                if (length < 0 || length > 16L * 1024 * 1024) throw new IOException("WebSocket 帧过大：" + length);
                 byte[] mask = new byte[4];
                 if (masked) readFully(mask);
                 byte[] payload = new byte[(int) length];
@@ -199,16 +200,37 @@ public final class WebSocketClient {
                     continue;
                 }
                 if (opcode == 0xA) continue;
-                if (opcode == 0x1) {
-                    // 分片文本：这里只处理单帧完整文本，协议不会发来长分片文本。
-                    if (fin) listener.onText(Bytes.fromUtf8(payload));
+                if (opcode == 0x1 || opcode == 0x2) {
+                    if (fin) {
+                        fragmentOpcode = 0;
+                        fragmentBuffer = null;
+                        if (opcode == 0x1) listener.onText(Bytes.fromUtf8(payload));
+                        else listener.onBinary(payload);
+                    } else {
+                        fragmentOpcode = opcode;
+                        fragmentBuffer = new ByteArrayOutputStream(payload.length);
+                        fragmentBuffer.write(payload);
+                    }
                     continue;
                 }
-                if (opcode == 0x2) {
-                    if (fin) listener.onBinary(payload);
+                if (opcode == 0x0) {
+                    if (fragmentOpcode == 0 || fragmentBuffer == null) {
+                        throw new IOException("收到意外的 WebSocket 分片帧");
+                    }
+                    if (fragmentBuffer.size() + payload.length > 16 * 1024 * 1024) {
+                        throw new IOException("WebSocket 分片总长度过大");
+                    }
+                    fragmentBuffer.write(payload);
+                    if (fin) {
+                        byte[] whole = fragmentBuffer.toByteArray();
+                        int kind = fragmentOpcode;
+                        fragmentOpcode = 0;
+                        fragmentBuffer = null;
+                        if (kind == 0x1) listener.onText(Bytes.fromUtf8(whole));
+                        else listener.onBinary(whole);
+                    }
                     continue;
                 }
-                if (opcode == 0x0) continue;
             }
         } catch (Exception error) {
             if (!closed) listener.onError(error instanceof Exception ? error : new IOException(String.valueOf(error)));
@@ -219,6 +241,12 @@ public final class WebSocketClient {
             closeQuietly();
             if (wasOpen || closeCode != 1006) listener.onClosed(closeCode, closeReason);
         }
+    }
+
+    private int readByte() throws IOException {
+        int value = in.read();
+        if (value < 0) throw new IOException("WebSocket 连接提前关闭");
+        return value;
     }
 
     private void readFully(byte[] buffer) throws IOException {

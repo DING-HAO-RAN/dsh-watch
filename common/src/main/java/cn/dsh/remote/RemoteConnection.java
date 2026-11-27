@@ -53,6 +53,7 @@ public final class RemoteConnection {
     private volatile boolean ready;
     private volatile boolean closed;
     private volatile String closeReason = "";
+    private final Object connectSignal = new Object();
 
     private final Map<String, PendingCall> pending = new HashMap<String, PendingCall>();
     private final Object pendingLock = new Object();
@@ -97,8 +98,6 @@ public final class RemoteConnection {
     public void connect(long timeoutMs) throws Exception {
         callback.onProgress("正在连接服务器");
         String wsUrl = toWebSocketUrl(serverUrl);
-        final Object signal = new Object();
-        final String[] failure = new String[1];
 
         socket = new WebSocketClient(wsUrl, new WebSocketClient.Listener() {
             @Override
@@ -140,9 +139,10 @@ public final class RemoteConnection {
         socket.connect((int) Math.min(timeoutMs, 20_000L));
 
         long deadline = System.currentTimeMillis() + timeoutMs;
-        synchronized (signal) {
+        synchronized (connectSignal) {
             while (!ready && !closed && System.currentTimeMillis() < deadline) {
-                signal.wait(200);
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining > 0) connectSignal.wait(Math.min(200L, remaining));
             }
         }
         if (closed && !ready) throw new IOException(closeReason.isEmpty() ? "连接失败" : closeReason);
@@ -185,7 +185,10 @@ public final class RemoteConnection {
             String text = entry.error.optString("message", "远程调用失败");
             throw new RemoteException(code, text);
         }
-        if (!entry.done) throw new IOException("远程调用超时：" + method);
+        if (entry.result == null) {
+            if (closed) throw new IOException(closeReason.isEmpty() ? "远程连接已断开" : closeReason);
+            if (!entry.done) throw new IOException("远程调用超时：" + method);
+        }
         return entry.result;
     }
 
@@ -336,13 +339,19 @@ public final class RemoteConnection {
             throw new RemoteException(entry.error.optString("code", "RPC_ERROR"),
                     entry.error.optString("message", "远程调用失败"));
         }
-        if (!entry.done) throw new IOException("远程调用超时：" + method);
+        if (entry.result == null) {
+            if (closed) throw new IOException(closeReason.isEmpty() ? "远程连接已断开" : closeReason);
+            if (!entry.done) throw new IOException("远程调用超时：" + method);
+        }
         return entry.result;
     }
 
     public void close() {
         closed = true;
         ready = false;
+        synchronized (connectSignal) {
+            connectSignal.notifyAll();
+        }
         if (noise != null) {
             noise.destroy();
             noise = null;
@@ -437,6 +446,9 @@ public final class RemoteConnection {
         noise.readHandshake(data);
         if (!noise.isComplete()) throw new IOException("Noise 握手未完成");
         ready = true;
+        synchronized (connectSignal) {
+            connectSignal.notifyAll();
+        }
         callback.onProgress("已连接");
         callback.onReady();
     }
@@ -523,6 +535,9 @@ public final class RemoteConnection {
         closed = true;
         ready = false;
         closeReason = reason;
+        synchronized (connectSignal) {
+            connectSignal.notifyAll();
+        }
         synchronized (pendingLock) {
             for (PendingCall entry : pending.values()) {
                 synchronized (entry) {

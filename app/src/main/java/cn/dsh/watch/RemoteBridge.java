@@ -60,21 +60,38 @@ final class RemoteBridge {
             if (connection != null && connection.isReady()) return;
             closeQuietly();
             String token = account.ensureAccessToken();
-            connection = new RemoteConnection(serverUrl, account.deviceId(),
-                    account.localPrivateKey(), account.localPublicKey(),
-                    hostDeviceId, hostPublicKey, token, clientVersion,
-                    new RemoteConnection.Callback() {
-                        @Override public void onReady() { }
-                        @Override public void onEvent(JSONObject message) { }
-                        @Override public void onClosed(String reason, boolean retryable) {
-                            lastError = reason;
-                            sessionCache = null;
-                        }
-                        @Override public void onProgress(String stage) { }
-                    });
-            connection.connect(30_000L);
+            try {
+                openConnection(token);
+            } catch (Exception error) {
+                String message = error.getMessage() == null ? "" : error.getMessage();
+                String refresh = account.refreshTokenValue();
+                if (message.contains("AUTH_INVALID") && refresh != null && !refresh.isEmpty()) {
+                    // 设备时钟偏慢或服务端提前吊销 access token 时，刷新一次再连。
+                    closeQuietly();
+                    account.refresh();
+                    openConnection(account.accessToken());
+                } else {
+                    throw error;
+                }
+            }
             lastError = "";
         }
+    }
+
+    private void openConnection(String token) throws Exception {
+        connection = new RemoteConnection(serverUrl, account.deviceId(),
+                account.localPrivateKey(), account.localPublicKey(),
+                hostDeviceId, hostPublicKey, token, clientVersion,
+                new RemoteConnection.Callback() {
+                    @Override public void onReady() { }
+                    @Override public void onEvent(JSONObject message) { }
+                    @Override public void onClosed(String reason, boolean retryable) {
+                        lastError = reason;
+                        sessionCache = null;
+                    }
+                    @Override public void onProgress(String stage) { }
+                });
+        connection.connect(30_000L);
     }
 
     void closeQuietly() {
@@ -103,8 +120,18 @@ final class RemoteBridge {
     JSONObject request(String method, String path, String query, JSONObject body) throws Exception {
         ensureConnected();
         Map<String, String> params = parseQuery(query);
-        String bodyText = body == null ? "" : body.toString();
+        try {
+            return dispatch(path, params, body);
+        } catch (java.io.IOException error) {
+            // 休眠后半开的 WebSocket 会在首次读写时才暴露断开，只对幂等读请求重连一次。
+            if (!"GET".equalsIgnoreCase(method)) throw error;
+            closeQuietly();
+            ensureConnected();
+            return dispatch(path, params, body);
+        }
+    }
 
+    private JSONObject dispatch(String path, Map<String, String> params, JSONObject body) throws Exception {
         if (path.equals("/api/status")) return statusResponse();
         if (path.equals("/api/sessions")) return sessionsResponse();
         if (path.equals("/api/workspaces")) return workspacesResponse();
@@ -123,7 +150,7 @@ final class RemoteBridge {
         if (path.equals("/api/file")) return fileResponse(params);
         if (path.equals("/api/terminals")) return terminalsResponse(params);
         throw new RemoteConnection.RemoteException("NOT_SUPPORTED",
-                "远程通道暂不支持该接口：" + path + (bodyText.isEmpty() ? "" : ""));
+                "远程通道暂不支持该接口：" + path);
     }
 
     private void ensureConnected() throws Exception {
@@ -289,18 +316,48 @@ final class RemoteBridge {
         JSONObject value = result.optJSONObject("value");
         if (value == null) value = new JSONObject();
 
+        JSONArray records = value.optJSONArray("records");
+        JSONArray normalizedSteps = normalizeSteps(records);
         JSONObject out = new JSONObject();
         out.put("ok", true);
         out.put("id", sessionId);
         out.put("running", running);
         out.put("title", summary == null ? "" : summary.optString("title", ""));
-        out.put("steps", normalizeSteps(value.optJSONArray("records")));
-        JSONObject usage = normalizeUsage(value.optJSONArray("records"));
-        out.put("usage", usage);
+        out.put("steps", normalizedSteps);
+        out.put("messages", messagesOfSteps(normalizedSteps));
+        out.put("usage", normalizeUsage(records));
         out.put("question", questionOf(value));
-        out.put("files", filesOf(value.optJSONArray("records")));
+        out.put("queue", summary == null || summary.optJSONArray("queue") == null
+                ? new JSONArray() : summary.optJSONArray("queue"));
+        out.put("files", filesOf(records));
+        out.put("beforeSeq", earliestSeqOf(records));
         out.put("through", value.optLong("through", 0L));
         out.put("hasMore", value.optBoolean("hasMore", false));
+        return out;
+    }
+
+    private static long earliestSeqOf(JSONArray records) {
+        long earliest = 0L;
+        if (records == null) return earliest;
+        for (int i = 0; i < records.length(); i++) {
+            JSONObject record = records.optJSONObject(i);
+            if (record == null) continue;
+            JSONObject event = record.optJSONObject("event");
+            if (event == null) continue;
+            long seq = event.optLong("seq", 0L);
+            if (seq > 0L && (earliest == 0L || seq < earliest)) earliest = seq;
+        }
+        return earliest;
+    }
+
+    private static JSONArray messagesOfSteps(JSONArray steps) {
+        JSONArray out = new JSONArray();
+        if (steps == null) return out;
+        for (int i = 0; i < steps.length(); i++) {
+            JSONObject item = steps.optJSONObject(i);
+            if (item == null || !"message".equals(item.optString("kind", ""))) continue;
+            out.put(item);
+        }
         return out;
     }
 
@@ -571,6 +628,7 @@ final class RemoteBridge {
 
     private JSONObject fileResponse(Map<String, String> params) throws Exception {
         String sessionId = value(params, "id");
+        if (sessionId.isEmpty()) sessionId = value(params, "session");
         String relative = value(params, "path");
         if (sessionId.isEmpty() || relative.isEmpty()) {
             throw new RemoteConnection.RemoteException("BAD_REQUEST", "缺少 id 或 path 参数");

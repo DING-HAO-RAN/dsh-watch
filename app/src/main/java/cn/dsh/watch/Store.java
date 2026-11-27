@@ -417,8 +417,14 @@ final class Store {
                 .apply();
     }
 
-    /** 断开连接：清除令牌，保留上次地址以便重连时预填。 */
+    /** 断开连接：清除令牌（远程设备则取消当前选中），保留设备列表以便重连。 */
     void clearToken() {
+        Device active = current();
+        if (active != null && active.isRemote()) {
+            prefs.edit().remove(KEY_BASE).remove(KEY_TOKEN)
+                    .remove(KEY_LAST_SESSION).remove(KEY_LAST_SESSION_TITLE).apply();
+            return;
+        }
         prefs.edit().remove(KEY_TOKEN).remove(KEY_LAST_SESSION).remove(KEY_LAST_SESSION_TITLE).apply();
         // 列表里对应那台也去掉令牌，否则切换回来又是一个废令牌。
         String address = base();

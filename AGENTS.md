@@ -27,7 +27,7 @@
 
 - **这是第二条独立通道，不是中继的替代**。中继仍负责局域网/公网直连且不需要插件与账号；远程通道用于「电脑不在同一网络」的场景，走 `https://dsh.r2049.cn` 账号服务器转发。两条路在设备列表里并列，用户自己选。
 - 共享实现在 [common/src/main/java/cn/dsh/remote](<common/src/main/java/cn/dsh/remote/>)，手表与手机各自编译时把它一起纳入（`build.ps1` / `build-phone.ps1` 都已把 `common/src/main/java` 加进源码清单）。**两边共用一份，不要复制出第二套加密实现**。
-- **加密必须自己实现，不能用第三方库**：三端是手写工具链，没有依赖管理。已实现的部件：`X25519`（RFC 7748 Montgomery ladder）、`ChaCha20Poly1305`（RFC 8439）、`Sha256`（含 HMAC/HKDF）、`NoiseIK`、`WebSocketClient`（RFC 6455 最小实现）、`FragmentAssembler`（DSHF 分片）。
+- **加密必须自己实现，不能用第三方库**：三端是手写工具链，没有依赖管理。已实现的部件：`X25519`（RFC 7748 Montgomery ladder）、`ChaCha20Poly1305`（RFC 8439）、`Sha256`（含 HMAC/HKDF）、`NoiseIK`、`WebSocketClient`（RFC 6455 最小实现，必须处理 `fin=false` / `0x0` 分片与穿插控制帧，否则大块 `relay` 帧被拆分时会静默超时）、`FragmentAssembler`（DSHF 分片）。`RemoteConnection.call/callRaw` 在中途断线时必须抛 `IOException`，不能静默返回 `null`。
 - **Noise IK 必须与上游逐字节一致**，验证方法是用上游 `fixtures/crypto/v1/noise-ik.json` 跑一遍（`message1` / `message2` / `transport` 三条都要对）。三个必须踩准的点：
   1. **响应方静态公钥要在握手前就 `mixHash` 进 transcript**（`<- s` 预共享），漏了会导致第一条消息就错；
   2. **`se` 的 DH 两个方向用的密钥不同**：发起方是 `静态私钥 × 响应方临时公钥`，响应方是 `临时私钥 × 发起方静态公钥`；
@@ -37,10 +37,10 @@
 - **接口翻译层是 `RemoteBridge`**：把中继那套 `/api/sessions`、`/api/session`、`/api/models` 等语义翻译成 DSH 原生 RPC，并复刻中继的整形逻辑（`normalizeSessionList` / `normalizeSteps` / `groupByProject` / `normalizeQueue`），这样界面代码三十余处调用一行都不用改。改中继的整形规则时必须同步改 `RemoteBridge`。
 - **参数形态与中继不同，新增端点前先核对**：`session/list` 用 `_request`；`session/page` 用 `{address:{kind,...}, throughSeq, maxMessages}`，子代理必须用 `{kind:'subagent', parentSessionId, childSessionId, mode}`；`session/modelCatalog` 返回的是 `groups` 而非 `providers`，且 `routing` 在 `routableProviders` 里过滤；`session/updateQueue` 是**按 itemId 操作单条**（`{sessionId, itemId, action:{kind}}`），不是整体替换。
 - **排队消息从 `projections.values.inbox` 读**：`next-step` 是插话、`next-turn` 是下一轮。会话内容（`session/page`）里没有队列字段，只能从投影拿。
-- **远程设备的 `base` 是 `remote://<hostDeviceId>`**。`Api` 按这个前缀分流到远程通道；`MainActivity.baseUrl()` **必须在交给 `Store.parse` 之前原样返回它**——否则解析成空串，请求走不到远程分支，表现是「已连接但列表永远空白」。
+- **远程设备的 `base` 是 `remote://<hostDeviceId>`**。`Api` 按这个前缀分流到远程通道；`MainActivity.baseUrl()` **必须在交给 `Store.parse` 之前原样返回它**——否则解析成空串，请求走不到远程分支，表现是「网络错误：no protocol: /api/sessions」。同时 `syncPublicAddress()` 必须跳过 `remote://`，`loadSessions()` 仅在存在 `alternateBase` 时才走备用地址重试（否则首轮失败会吞掉错误页）。`Api.remoteRequest` 走远程专用错误文案（`friendlyRemote`），不套用局域网中继提示。
 - **`onRemotePage` 必须在离开远程页时清掉**（`showSessionList()` 里统一清），否则 `onListPage()` 恒为 false，所有列表回调都被丢弃。这个坑实际踩过一次。
 - **远程连接的建立顺序不能变**：`hello` → `hello.ack` → `connect.request` → `connect.accepted` → `secure.handshake`（step 1/2）→ Noise 完成 → 业务 RPC。Noise 未完成前发业务消息会被 Host 丢弃。
-- **令牌必须跨启动保留，且轮换后立刻写回**：服务端每次 refresh 都换新 refresh token，旧的不再可用。`Store` 里存 `{serverUrl, deviceId, accessToken, refreshToken, 两个过期时间, account, privateKey, publicKey}`。**测试时反复调用 refresh 会把令牌链走乱**，真机验证前先用 `register-owned-role` 用 host 凭据重新注册一个 client 角色。
+- **令牌必须跨启动保留，且轮换后立刻写回**：服务端每次 refresh 都换新 refresh token，旧的不再可用。`Store` 里存 `{serverUrl, deviceId, accessToken, refreshToken, 两个过期时间, account, privateKey, publicKey}`。`RemoteAccount.ensureAccessToken()`/`refresh()` 需加锁防止并发重复刷新，并挂 `TokenListener` 确保 `RemoteBridge` 后台自动续期后也立刻写回 `Store`。**测试时反复调用 refresh 会把令牌链走乱**，真机验证前先用 `register-owned-role` 用 host 凭据重新注册一个 client 角色。
 - 桌面面板新增「远程访问」区块（`FillRemoteState`）：只读 `~/.dsh/remote/servers/*/host/{device,server-credentials}.json`，**不调用插件接口**（插件没有对外查询端口）。读不到就当未安装，中继照常工作。
 
 ## 思考内容

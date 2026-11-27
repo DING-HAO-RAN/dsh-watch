@@ -503,7 +503,8 @@ public class MainActivity extends Activity {
 
         final EditText hostField = new EditText(this);
         hostField.setHint("地址，如 192.168.1.121 或 https://xxx.com");
-        hostField.setText(pendingHost.isEmpty() ? store.base() : pendingHost);
+        String currentBase = store.base();
+        hostField.setText(pendingHost.isEmpty() ? (currentBase.startsWith("remote://") ? "" : currentBase) : pendingHost);
         hostField.setTextSize(13);
         hostField.setTextColor(WatchUi.FG);
         hostField.setHintTextColor(WatchUi.MUTED);
@@ -645,6 +646,8 @@ public class MainActivity extends Activity {
             if (!privateKey.isEmpty() && !publicKey.isEmpty()) {
                 account.setLocalKeys(cn.dsh.remote.Bytes.unb64u(privateKey), publicKey);
             }
+            // 后台自动刷新令牌后立即写回，否则下次启动拿着已轮换作废的旧 refreshToken 会直接失效。
+            account.setTokenListener(this::saveRemoteAccount);
             remoteAccount = account;
             return account;
         } catch (Exception error) {
@@ -754,6 +757,7 @@ public class MainActivity extends Activity {
                 try {
                     RemoteAccount account = new RemoteAccount(
                             server.isEmpty() ? RemoteAccount.DEFAULT_SERVER : server);
+                    account.setTokenListener(this::saveRemoteAccount);
                     account.loginWithPassword(email, password);
                     saveRemoteAccount(account);
                     runOnUiThread(() -> {
@@ -1146,6 +1150,7 @@ public class MainActivity extends Activity {
     private void syncPublicAddress() {
         if (!store.paired()) return;
         final String current = store.base();
+        if (current.startsWith("remote://")) return;
         api.get(baseUrl(), "/api/identity", store.token(), result -> {
             if (destroyed || !result.ok || result.value == null) return;
             String publicUrl = Api.text(result.value, "publicUrl");
@@ -1304,8 +1309,18 @@ public class MainActivity extends Activity {
         return notice;
     }
 
+    private void clearActiveBridge() {
+        if (remoteBridge != null) {
+            remoteBridge.closeQuietly();
+            remoteBridge = null;
+        }
+        remoteDeviceBase = "";
+        api.setRemoteBridge(null);
+    }
+
     private void disconnect() {
         store.clearToken();
+        clearActiveBridge();
         sessions.clear();
         projects.clear();
         pending.clear();
@@ -1331,8 +1346,9 @@ public class MainActivity extends Activity {
             if (destroyed || !onListPage()) return;
             if (!result.ok) {
                 // 连不上时先自动试这台设备的另一个入口（局域网↔公网）。
-                // 成功切换后会重新拉一次，用户不必自己去改地址。
-                if (!alternateTried) {
+                // 成功切换后会重新拉一次，用户不必自己去改地址；没有备用地址时直接展示错误。
+                String alternate = store.alternateFor(store.base());
+                if (!alternateTried && !alternate.isEmpty() && !alternate.equals(store.base())) {
                     alternateTried = true;
                     tryAlternateEndpoint(() -> {
                         alternateTried = false;
@@ -1411,6 +1427,7 @@ public class MainActivity extends Activity {
 
         ui.add(page, ui.button("重新配对", false, () -> {
             store.clearToken();
+            clearActiveBridge();
             showConnect();
         }), 0, 0);
         // 错误页也要能开菜单（右键回到项目列表），否则用户被锁在这一页。
@@ -1592,6 +1609,7 @@ public class MainActivity extends Activity {
         // （换网、中继换机或换端口）就再也进不了设置页，只能卸载重装。
         ui.add(page, ui.button("重新配对", false, () -> {
             store.clearToken();
+            clearActiveBridge();
             showConnect();
         }), 0, 0);
         // 手势与正常会话页保持一致，否则左滑开不了菜单、右滑回不去列表。

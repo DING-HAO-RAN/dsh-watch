@@ -168,7 +168,7 @@ final class Api {
                 JSONObject value = bridge.request(method, path, query, body);
                 deliver(callback, Result.success(value));
             } catch (Exception error) {
-                deliver(callback, Result.failure(friendly(error)));
+                deliver(callback, Result.failure(friendlyRemote(error)));
             }
         });
     }
@@ -217,6 +217,21 @@ final class Api {
                 if (connection != null) connection.disconnect();
             }
         });
+    }
+
+    /** 把远程通道的异常转成用户能看懂的话，避免套用局域网中继的提示。 */
+    private static String friendlyRemote(Exception error) {
+        String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+        if (error instanceof java.net.SocketTimeoutException) return "连接超时，请检查网络";
+        if (error instanceof java.net.UnknownHostException) return "找不到远程服务器地址";
+        if (message.contains("AUTH_INVALID") || message.contains("尚未登录远程账号")
+                || message.contains("登录已过期")) {
+            return "远程登录已过期，请到设置里重新登录";
+        }
+        if (message.contains("HOST_OFFLINE")) return "电脑端远程插件不在线";
+        if (message.contains("MEMBERSHIP_REQUIRED")) return "当前账号无权连接这台电脑";
+        if (error instanceof cn.dsh.remote.RemoteConnection.RemoteException) return message;
+        return "远程连接失败：" + message;
     }
 
     /** 把技术性异常转成用户能看懂的话。 */
