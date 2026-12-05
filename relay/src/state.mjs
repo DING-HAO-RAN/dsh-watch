@@ -216,46 +216,58 @@ export function normalizeSessionList(value, includeSubagents = false, limit = MA
     const origin = String(item?.origin ?? '')
     const isSubagent = origin === SUBAGENT_ORIGIN
     if (isSubagent && !includeSubagents) continue
-    const values = item?.projections?.values ?? {}
-    const title = values.title
-    const cwd = typeof item?.cwd === 'string' ? item.cwd : ''
-    const model = values.modelSelection?.next ?? values.modelSelection?.lastUsed
-    const identity = values.subagent
-    const timing = values.subagentTiming ?? {}
-    sessions.push({
-      id: String(item?.sessionId ?? ''),
-      // 空标题的会话用工作目录名兜底，手表上至少能区分。
-      title: typeof title === 'string' && title.trim() !== '' ? title.trim() : (cwd === '' ? '未命名会话' : basename(cwd)),
-      running: item?.running === true,
-      blank: item?.blank === true,
-      waiting: questionOfSession(item) !== undefined,
-      updatedAt: Number(item?.updatedAt ?? 0),
-      seq: Number(item?.projections?.asOfSeq ?? 0),
-      subagent: isSubagent,
-      // 子代理会话靠 parentSessionId 挂回父会话；普通会话为空串。
-      parentId: typeof item?.parentSessionId === 'string' ? item.parentSessionId : '',
-      // 子代理的显示名来自它自己的 subagent.label（continuable 模式必有）。
-      subagentLabel: typeof identity?.label === 'string' ? identity.label : '',
-      subagentMode: typeof identity?.mode === 'string' ? identity.mode : '',
-      agentAvailable: item?.agentAvailable === true,
-      // 子代理耗时与活跃标记：settledMs 是已跑时长，active 存在表示当前仍在跑。
-      settledMs: numberOr(timing.settledMs),
-      active: timing.active !== undefined && timing.active !== null,
-      completed: timing.lastTurnCompleted === true,
-      // 轮数与步数：子任务列表里用来显示「干了多少活」。
-      turns: numberOr(values?.sessionStats?.turns),
-      steps: numberOr(values?.sessionStats?.steps),
-      cwd,
-      // 项目分组用：取工作目录的最后一段作为组名，根目录会话归到「未分组」。
-      project: projectNameOf(cwd),
-      projectPath: cwd,
-      provider: typeof model?.provider === 'string' ? model.provider : '',
-      model: typeof model?.model === 'string' ? model.model : '',
-      effort: typeof model?.reasoningEffort === 'string' ? model.reasoningEffort : '',
-    })
+    sessions.push(normalizeSessionItem(item))
   }
   sessions.sort((a, b) => b.updatedAt - a.updatedAt)
   return limit > 0 ? sessions.slice(0, limit) : sessions
+}
+
+/**
+ * 把 `session/list` 的单个条目压成手表用的会话摘要。
+ *
+ * 单独抽出来是为了让事件流能增量维护索引：`api-session/added` 推来的条目与
+ * `session/list` 的条目同构，就地替换一条即可，不必为一次新建会话重拉 9 秒的列表。
+ * @param {unknown} item `session/list` 的一项
+ */
+export function normalizeSessionItem(item) {
+  const origin = String(item?.origin ?? '')
+  const values = item?.projections?.values ?? {}
+  const title = values.title
+  const cwd = typeof item?.cwd === 'string' ? item.cwd : ''
+  const model = values.modelSelection?.next ?? values.modelSelection?.lastUsed
+  const identity = values.subagent
+  const timing = values.subagentTiming ?? {}
+  return {
+    id: String(item?.sessionId ?? ''),
+    // 空标题的会话用工作目录名兜底，手表上至少能区分。
+    title: typeof title === 'string' && title.trim() !== '' ? title.trim() : (cwd === '' ? '未命名会话' : basename(cwd)),
+    running: item?.running === true,
+    blank: item?.blank === true,
+    waiting: questionOfSession(item) !== undefined,
+    updatedAt: Number(item?.updatedAt ?? 0),
+    seq: Number(item?.projections?.asOfSeq ?? 0),
+    subagent: origin === SUBAGENT_ORIGIN,
+    // 子代理会话靠 parentSessionId 挂回父会话；普通会话为空串。
+    parentId: typeof item?.parentSessionId === 'string' ? item.parentSessionId : '',
+    // 子代理的显示名来自它自己的 subagent.label（continuable 模式必有）。
+    subagentLabel: typeof identity?.label === 'string' ? identity.label : '',
+    subagentMode: typeof identity?.mode === 'string' ? identity.mode : '',
+    agentAvailable: item?.agentAvailable === true,
+    // 子代理耗时与活跃标记：settledMs 是已跑时长，active 存在表示当前仍在跑。
+    settledMs: numberOr(timing.settledMs),
+    active: timing.active !== undefined && timing.active !== null,
+    completed: timing.lastTurnCompleted === true,
+    // 轮数与步数：子任务列表里用来显示「干了多少活」。
+    turns: numberOr(values?.sessionStats?.turns),
+    steps: numberOr(values?.sessionStats?.steps),
+    cwd,
+    // 项目分组用：取工作目录的最后一段作为组名，根目录会话归到「未分组」。
+    project: projectNameOf(cwd),
+    projectPath: cwd,
+    provider: typeof model?.provider === 'string' ? model.provider : '',
+    model: typeof model?.model === 'string' ? model.model : '',
+    effort: typeof model?.reasoningEffort === 'string' ? model.reasoningEffort : '',
+  }
 }
 
 /** 数字兜底：非有限数一律按 0 处理，避免手表端拿到 null 崩掉。 */

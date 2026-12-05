@@ -67,8 +67,13 @@ namespace DshRelay
             return true;
         }
 
-        /// <summary>当前 authority 对应的会话 cookie。</summary>
-        private string CookieHeader()
+        /// <summary>
+        /// 当前 authority 对应的会话 cookie。
+        ///
+        /// 公开是为了让事件流（DshEventStream）在 WebSocket 握手时带上同一张票：
+        /// `/api/remote.mux` 与一元 RPC 用的是同一套鉴权。
+        /// </summary>
+        public string CookieHeader()
         {
             lock (gate)
             {

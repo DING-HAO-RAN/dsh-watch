@@ -14,11 +14,11 @@ import { createSocket } from 'node:dgram'
 import { networkInterfaces } from 'node:os'
 import { readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { readFile, readdir, stat, writeFile } from 'node:fs/promises'
-import { basename, extname, join, resolve, sep } from 'node:path'
+import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import { moduleDirectory } from './paths.mjs'
 import { TerminalHub } from './terminals.mjs'
-import { MAX_MESSAGES, MAX_SESSIONS, groupByProject, normalizeMessages, normalizeModelCatalog, normalizePlan, normalizeQueue, normalizeSessionList, normalizeSteps, normalizeUsage, questionOfSession, subagentsOf } from './state.mjs'
+import { MAX_MESSAGES, MAX_SESSIONS, groupByProject, normalizeMessages, normalizeModelCatalog, normalizePlan, normalizeQueue, normalizeSessionItem, normalizeSessionList, normalizeSteps, normalizeUsage, questionOfSession, subagentsOf } from './state.mjs'
 
 /**
  * 控制面板静态文件所在目录。
@@ -307,6 +307,10 @@ export class RelayServer {
     this.sessionCacheAt = 0
     this.sessionPending = undefined
     this.sessionRefreshing = false
+    /** 索引快照文件：启动时先读它，避免第一屏等 session/list 的 9 秒。 */
+    this.indexFile = options.stateFile === undefined ? undefined : join(dirname(options.stateFile), 'session-index.json')
+    /** 快照写入节流：事件流会连续推很多条，不必每条都落盘。 */
+    this.indexSavedAt = 0
     /** 会话内容缓存：key 见 readSession，值是裁剪后的完整响应。 */
     this.sessionPages = new Map()
     /** sessionId → 到期时间：发出消息后的一小段时间内当作运行中，见 OPTIMISTIC_RUNNING_MS。 */
@@ -319,6 +323,46 @@ export class RelayServer {
     this.beaconSocket = undefined
     this.startedAt = Date.now()
     this.loadTokens()
+    this.loadIndexSnapshot()
+  }
+
+  /**
+   * 载入上次运行留下的会话索引快照。
+   *
+   * 为什么需要：`session/list` 实测要 **9.2 秒**（921 个会话），中继刚起来时
+   * 手表的第一屏只能干等——这正是「应用启动时对话加载过慢」。预热只在后台跑，
+   * 而用户往往在中继启动后几秒内就打开手表，那时预热还没回来。
+   *
+   * 有了快照，启动瞬间就有列表可发（内容最多旧一次会话时长），后台刷新一到就替换。
+   * 快照只是缓存：读失败、格式不认识一律忽略，绝不影响正常拉取。
+   */
+  loadIndexSnapshot() {
+    if (this.indexFile === undefined) return
+    try {
+      const parsed = JSON.parse(readFileSync(this.indexFile, 'utf8'))
+      const list = Array.isArray(parsed?.sessions) ? parsed.sessions : undefined
+      if (list === undefined || list.length === 0) return
+      this.sessionCache = list
+      // 标记为「已过期」：下一次 sessionIndex() 会立刻触发后台刷新，
+      // 因此快照只在启动后的头几秒被用到。
+      this.sessionCacheAt = 0
+      this.log(`已从快照恢复 ${String(list.length)} 条会话（正在后台刷新）`)
+    } catch (error) {
+      if (error.code !== 'ENOENT') this.log(`读取会话快照失败（忽略）：${String(error.message)}`)
+    }
+  }
+
+  /** 把会话索引写入快照，供下次启动秒开。失败不影响服务。 */
+  saveIndexSnapshot() {
+    if (this.indexFile === undefined || this.sessionCache === undefined) return
+    const now = Date.now()
+    if (now - this.indexSavedAt < 15_000) return
+    this.indexSavedAt = now
+    try {
+      writeFileSync(this.indexFile, JSON.stringify({ version: 1, sessions: this.sessionCache }), { mode: 0o600 })
+    } catch (error) {
+      this.log(`保存会话快照失败（忽略）：${String(error.message)}`)
+    }
   }
 
   /** 载入上次运行留下的令牌，避免中继重启后手表需要重新配对。 */
@@ -436,6 +480,7 @@ export class RelayServer {
         .then((value) => {
           this.sessionCache = normalizeSessionList(value, true, 0)
           this.sessionCacheAt = Date.now()
+          this.saveIndexSnapshot()
           return this.sessionCache
         })
         .finally(() => { this.sessionPending = undefined })
@@ -456,6 +501,7 @@ export class RelayServer {
       .then((value) => {
         this.sessionCache = normalizeSessionList(value, true, 0)
         this.sessionCacheAt = Date.now()
+        this.saveIndexSnapshot()
       })
       .catch((error) => {
         this.log(`后台刷新会话列表失败（继续用旧数据）：${String(error.message)}`)
@@ -466,9 +512,66 @@ export class RelayServer {
       .finally(() => { this.sessionRefreshing = false })
   }
 
+  /**
+   * 用事件流就地更新会话索引，省掉一次 9 秒的全量拉取。
+   *
+   * 依据（实测）：DSH 通过 `$events` 推 `api-session/added`（带完整条目，
+   * 与 `session/list` 的一项同构）与 `api-session/status`（sessionId + running）。
+   * 新建会话、运行状态翻转都不必再穿透到 `session/list`。
+   *
+   * 只更新已存在的索引：快照还没恢复时不做增量，免得拼出一个残缺的列表。
+   */
+  applySessionEvent(frame) {
+    if (this.sessionCache === undefined) return
+    if (frame.type !== 'emit') return
+    if (frame.event === 'api-session/added') {
+      const item = Array.isArray(frame.args) ? frame.args[0] : undefined
+      if (item === undefined || typeof item !== 'object') return
+      const fresh = normalizeSessionItem(item)
+      if (fresh.id === '') return
+      const index = this.sessionCache.findIndex((entry) => entry.id === fresh.id)
+      if (index < 0) this.sessionCache.push(fresh)
+      else this.sessionCache[index] = fresh
+      this.sessionCacheAt = Date.now()
+      this.saveIndexSnapshot()
+      return
+    }
+    if (frame.event === 'api-session/status') {
+      const sessionId = String(frame.args?.[0] ?? '')
+      const running = frame.args?.[1] === true
+      if (sessionId === '') return
+      const entry = this.sessionCache.find((item) => item.id === sessionId)
+      if (entry === undefined || entry.running === running) return
+      entry.running = running
+      // 状态变了但内容没变，索引仍然可信，不必立刻全量重拉。
+      this.sessionCacheAt = Date.now()
+    }
+  }
+
   /** 会话数据变了（发送、重命名等）时让缓存立刻过期，下一次读取会重新拉。 */
   invalidateSessionIndex() {
     this.sessionCacheAt = 0
+  }
+
+  /**
+   * 取单个会话的摘要（running / 父地址 / 子代理模式）。
+   *
+   * 与 `sessionIndex()` 的区别：**索引没就绪时不等待**。打开会话页只需要一条摘要，
+   * 为它干等 9 秒的全量列表毫无意义；查不到就返回 undefined，让会话页先用
+   * 「非运行中 + 普通会话地址」正常打开，索引随后在后台补齐。
+   *
+   * 唯一的代价是子代理会话在这一瞬间可能拿不到父地址——那也只影响第一次打开，
+   * 4 秒后的自动刷新就正常了。
+   */
+  async sessionSummary(sessionId) {
+    if (this.sessionCache !== undefined) {
+      const found = this.sessionCache.find((item) => item.id === sessionId)
+      if (found !== undefined) return found
+    }
+    // 后台补索引，本次不等。
+    if (this.sessionCache === undefined) void this.sessionIndex().catch(() => {})
+    else if (Date.now() - this.sessionCacheAt >= FRESH_MS) this.refreshSessionIndex()
+    return undefined
   }
 
   /**
@@ -534,6 +637,8 @@ export class RelayServer {
         if (record.eventId === frame.eventId) this.pendingEvents.delete(key)
       }
     }
+    // 会话增删与运行状态直接反映到索引上，省掉一次 9 秒的全量拉取。
+    this.applySessionEvent(frame)
   }
 
   /** 汇总当前所有待答问题（跨会话），供手表列表页提示。 */
@@ -829,8 +934,10 @@ export class RelayServer {
       // running 与父地址都从列表摘要读：projections 里没有 running，子代理的历史
       // 又必须靠父地址才能读到。走 sessionIndex 的短缓存——几百个会话时
       // 每次都拉全量列表会让打开会话明显卡住（实测 700+ 会话要十几秒）。
-      const listed = await this.sessionIndex()
-      const summary = listed.find((item) => item.id === sessionId)
+      //
+      // **绝不能在这里无脑 await sessionIndex()**：没有快照时那是一次 9 秒的等待，
+      // 表现就是「点开会话转圈很久」。有缓存就同步查，查不到让后台补。
+      const summary = await this.sessionSummary(sessionId)
       json(res, 200, await this.readSession(
         sessionId,
         summary?.running === true,

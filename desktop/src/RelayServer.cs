@@ -55,6 +55,13 @@ namespace DshRelay
 
         private TcpListener listener;
         private Thread acceptThread;
+        /// <summary>到 DSH 的 $events 长连（提问与审批的来源）。</summary>
+        private DshEventStream events;
+        /// <summary>callId → 待答提问（来自事件流的前台提问）。</summary>
+        private readonly Dictionary<string, PendingAsk> pendingAsks = new Dictionary<string, PendingAsk>();
+        /// <summary>eventId → 待审批请求。</summary>
+        private readonly Dictionary<string, PendingApproval> pendingApprovals = new Dictionary<string, PendingApproval>();
+        private readonly object eventsGate = new object();
         /// <summary>接收手表查询的 socket（绑定 19391）。</summary>
         private UdpClient beacon;
         /// <summary>专门用来发广播与单播回复的 socket（不绑定固定端口）。</summary>
@@ -121,6 +128,8 @@ namespace DshRelay
             this.Theme = settings.Theme;
 
             Persist();
+            // 会话索引快照：启动时先读它，避免手表第一屏干等 session/list 的 9 秒。
+            LoadIndexSnapshot();
             if (tokens.Count > 0)
             {
                 log("已恢复 " + tokens.Count + " 个配对令牌，配对码沿用 " + this.PairingCode);
@@ -528,6 +537,71 @@ namespace DshRelay
             settings.Save(stateDirectory);
         }
 
+        /// <summary>
+        /// 载入上次运行留下的会话索引快照。
+        ///
+        /// 为什么需要：`session/list` 实测要 **9.2 秒**（921 个会话），中继刚起来时
+        /// 手表的第一屏只能干等——这正是「应用启动时对话加载过慢」。预热是后台线程，
+        /// 用户往往在中继启动后几秒内就打开手表，那时还没拉完。
+        ///
+        /// 有快照时启动瞬间就有列表可发（最多旧一次会话时长），后台刷新一到就替换。
+        /// 快照只是缓存：读失败、格式不认识一律忽略。
+        /// </summary>
+        private void LoadIndexSnapshot()
+        {
+            if (stateDirectory == null) return;
+            string file = Path.Combine(stateDirectory, "session-index.json");
+            try
+            {
+                if (!File.Exists(file)) return;
+                var parsed = ParseJson(File.ReadAllText(file, Encoding.UTF8)) as Dictionary<string, object>;
+                var sessions = ListField(parsed, "sessions");
+                if (sessions == null || sessions.Count == 0) return;
+                lock (sharedGate)
+                {
+                    if (sharedItems != null) return;
+                    sharedItems = sessions;
+                    // 标记为「已过期」：下一次 SharedItems() 会立刻触发后台刷新，
+                    // 因此快照只在启动后的头几秒被用到。
+                    sharedAt = 0;
+                }
+                log("已从快照恢复 " + sessions.Count + " 条会话（正在后台刷新）");
+            }
+            catch (Exception error)
+            {
+                log("读取会话快照失败（忽略）：" + error.Message);
+            }
+        }
+
+        /// <summary>把会话索引写入快照，供下次启动秒开。失败不影响服务。</summary>
+        private void SaveIndexSnapshot()
+        {
+            if (stateDirectory == null) { StartupLog.Write("快照：没有状态目录，跳过"); return; }
+            long now = NowMs();
+            if (now - indexSavedAt < 15000) return;
+            List<object> snapshot;
+            lock (sharedGate)
+            {
+                if (sharedItems == null) { StartupLog.Write("快照：索引还是空的，跳过"); return; }
+                snapshot = sharedItems;
+            }
+            indexSavedAt = now;
+            try
+            {
+                var payload = new Dictionary<string, object>();
+                payload["version"] = 1;
+                payload["sessions"] = snapshot;
+                string file = Path.Combine(stateDirectory, "session-index.json");
+                Directory.CreateDirectory(stateDirectory);
+                File.WriteAllText(file, json.Serialize(payload), Encoding.UTF8);
+                StartupLog.Write("会话快照已保存：" + snapshot.Count + " 条 -> " + file);
+            }
+            catch (Exception error)
+            {
+                StartupLog.Write("保存会话快照失败（忽略）：" + error.Message);
+            }
+        }
+
         /// <summary>生成易读的 6 位配对码（避开容易看错的 0/O/1/I）。</summary>
         public static string NewPairingCode()
         {
@@ -561,12 +635,31 @@ namespace DshRelay
             acceptThread.Start();
 
             StartBeacon();
+            StartEvents();
+        }
+
+        /// <summary>
+        /// 建立到 DSH 的事件流。
+        ///
+        /// **这是「提问能显示在手表上」的前提**：前台仍在等待（open）的提问只经这条
+        /// WebSocket 下发，投影里查不到。没有它，手表在 AI 提问时永远只看到「运行中」。
+        /// </summary>
+        private void StartEvents()
+        {
+            if (events != null) return;
+            events = new DshEventStream(
+                delegate { return dsh; },
+                OnEventFrame,
+                delegate (string message) { log(message); });
+            events.Start();
         }
 
         public void Stop()
         {
             stopping = true;
             Running = false;
+            try { if (events != null) events.Stop(); } catch { }
+            events = null;
             try { if (listener != null) listener.Stop(); } catch { }
             try { if (beaconTimer != null) beaconTimer.Dispose(); } catch { }
             try { if (beacon != null) beacon.Close(); } catch { }
@@ -845,6 +938,9 @@ namespace DshRelay
                 runningCache = new Dictionary<string, bool>();
                 runningCheckedAt = 0;
             }
+            // 事件流是绑在旧端口上的长连，DSH 换端口后它必然已经断了。
+            // 这里显式重连一次，否则提问通道要等自动重连的退避（最长 15 秒）才恢复。
+            if (events != null) events.Refresh();
             log("中继已切换到新的 DSH 连接（端口 " + fresh.Port + "）");
         }
         /// <summary>正在重新定位 DSH（防止并发请求同时重连）。</summary>
@@ -896,6 +992,8 @@ namespace DshRelay
         private List<object> sharedItems;
         private long sharedAt;
         private bool sharedRefreshing;
+        /// <summary>会话索引快照的写入节流（事件流会连续推很多条）。</summary>
+        private long indexSavedAt;
         /// <summary>共享列表的新鲜期：比手表列表页的 10 秒轮询短，比会话页的 4 秒刷新长。</summary>
         private const long SharedFreshMs = 6000;
 
@@ -988,6 +1086,7 @@ namespace DshRelay
                     sharedAt = NowMs();
                     sharedRefreshing = false;
                 }
+                SaveIndexSnapshot();
                 // 列表一变，running 缓存立刻作废：否则手表会看到过期状态。
                 lock (runningGate)
                 {
@@ -1017,6 +1116,7 @@ namespace DshRelay
                 try
                 {
                     SharedItems();
+                    SaveIndexSnapshot();
                     StartupLog.Write("会话索引已预热");
                 }
                 catch (Exception error)
@@ -1499,7 +1599,9 @@ namespace DshRelay
             session["id"] = GetString(item, "sessionId");
             session["title"] = title;
             session["running"] = GetBool(item, "running");
-            session["waiting"] = HasActiveQuestion(values);
+            // waiting 也要算上事件流里的前台提问：投影里不登记 open 状态，
+            // 只看投影会让「AI 正在等你」的会话在列表里显示成普通运行中。
+            session["waiting"] = HasActiveQuestion(values) || EventQuestionOf(GetString(item, "sessionId")) != null;
             session["updatedAt"] = GetLong(item, "updatedAt");
             session["project"] = ProjectName(cwd);
             session["projectPath"] = cwd;
@@ -1645,10 +1747,34 @@ namespace DshRelay
             result["usage"] = Usage.Normalize(values);
             result["plan"] = NormalizePlan(values);
 
+            // 提问有两个来源：投影里的 continued（带 callId）与事件流里的 open
+            // （只有 eventId）。后者是「AI 正在电脑上问你」的那种，投影里根本查不到，
+            // 必须在这里补上——否则手表点进会话什么也看不到，也没法回答。
             var question = ActiveQuestion(values);
+            if (question == null) question = EventQuestionOf(id);
             if (question != null) result["question"] = question;
             result["files"] = StepFiles(records);
             return Http.Json(200, result);
+        }
+
+        /** 取某个会话当前的前台提问（来自事件流）。没有则返回 null。 */
+        private Dictionary<string, object> EventQuestionOf(string sessionId)
+        {
+            lock (eventsGate)
+            {
+                foreach (var pair in pendingAsks)
+                {
+                    var ask = pair.Value;
+                    if (ask.SessionId != sessionId) continue;
+                    var entry = new Dictionary<string, object>();
+                    entry["callId"] = ask.CallId;
+                    entry["eventId"] = ask.EventId;
+                    entry["state"] = "open";
+                    entry["questions"] = CompactQuestions(ask.Questions);
+                    return entry;
+                }
+            }
+            return null;
         }
 
         /// <summary>
@@ -2232,6 +2358,31 @@ namespace DshRelay
 
             var answer = new Dictionary<string, object>();
             answer["answers"] = normalized;
+
+            // 通道一：问题仍在前台等待时，DSH 只认 $events/result 回填——它按
+            // clientId + eventId 关联，**不需要 callId**。这也是唯一能答前台提问的路。
+            string eventId = Convert.ToString(body.ContainsKey("eventId") ? body["eventId"] : "");
+            if (string.IsNullOrEmpty(eventId)) eventId = EventIdOf(callId);
+            if (!string.IsNullOrEmpty(eventId))
+            {
+                try
+                {
+                    if (events == null) throw new DshException("events-missing", "事件流未建立");
+                    events.Resolve(eventId, answer);
+                    lock (eventsGate) { pendingAsks.Remove(callId); }
+                    InvalidateSession(sessionId);
+                    var viaEvents = new Dictionary<string, object>();
+                    viaEvents["ok"] = true;
+                    viaEvents["via"] = "events";
+                    return Http.Json(200, viaEvents);
+                }
+                catch (Exception error)
+                {
+                    log("事件流应答失败，改用 RPC 补答：" + error.Message);
+                }
+            }
+
+            // 通道二：问题已超时挂起（continued）时用 RPC 补答。
             var args = new Dictionary<string, object>();
             args["agentId"] = sessionId;
             args["callId"] = callId;
@@ -2250,13 +2401,17 @@ namespace DshRelay
         /// <summary>
         /// 汇总待答问题。
         ///
-        /// 只有投影里登记为 continued（超时挂起）的问题能在这里看到；
-        /// 前台仍等待（open）的问题只经 WebSocket 事件流下发，桌面版应用不必处理它
-        /// ——官方桌面客户端自己会应答那条通道，手表只需处理需要人工补答的情形。
+        /// 两个来源合并，缺一不可：
+        /// - **投影**里登记的是 continued（超时挂起）的问题，带 callId，走 RPC 补答；
+        /// - **事件流**收到的是前台仍等待（open）的问题，只有 eventId，走 $events/result 回填。
+        ///
+        /// 早期只查投影，于是「AI 正在电脑上问你」这类前台提问在手表上永远看不到——
+        /// 这正是用户报的「有提问但进手表看不到、也回答不了」。
         /// </summary>
         private List<object> PendingQuestions(List<object> sessions)
         {
             var pending = new List<object>();
+            var seen = new Dictionary<string, bool>();
             foreach (var raw in sessions)
             {
                 var session = raw as Dictionary<string, object>;
@@ -2275,17 +2430,56 @@ namespace DshRelay
                 {
                     var question = item as Dictionary<string, object>;
                     if (question == null) continue;
+                    string callId = GetString(question, "callId");
+                    if (callId.Length > 0) seen[callId] = true;
                     var entry = new Dictionary<string, object>();
                     entry["sessionId"] = session["id"];
                     entry["sessionTitle"] = session["title"];
-                    entry["callId"] = GetString(question, "callId");
+                    entry["callId"] = callId;
                     entry["state"] = GetString(question, "state");
-                    entry["eventId"] = "";
+                    // 投影里没有 eventId；但事件流可能已经收到同一个 callId，补上它
+                    // 就能让手表优先走更快的回填通道。
+                    entry["eventId"] = EventIdOf(callId);
                     entry["questions"] = CompactQuestions(ListField(question, "questions"));
                     pending.Add(entry);
                 }
             }
+
+            // 事件流来源：前台 open 的问题，投影里完全没有记录。
+            foreach (var raw in EventPendingAsks())
+            {
+                var ask = raw as Dictionary<string, object>;
+                if (ask == null) continue;
+                string callId = GetString(ask, "callId");
+                if (callId.Length > 0 && seen.ContainsKey(callId)) continue;
+                ask["sessionTitle"] = TitleOfSession(sessions, GetString(ask, "sessionId"));
+                pending.Add(ask);
+            }
             return pending;
+        }
+
+        /** 按 callId 反查事件流里的 eventId；没有返回空串。 */
+        private string EventIdOf(string callId)
+        {
+            if (string.IsNullOrEmpty(callId)) return "";
+            lock (eventsGate)
+            {
+                PendingAsk ask;
+                if (pendingAsks.TryGetValue(callId, out ask)) return ask.EventId;
+            }
+            return "";
+        }
+
+        private static string TitleOfSession(List<object> sessions, string sessionId)
+        {
+            foreach (var raw in sessions)
+            {
+                var session = raw as Dictionary<string, object>;
+                if (session == null) continue;
+                if (Convert.ToString(session["id"]) != sessionId) continue;
+                return Convert.ToString(session["title"]);
+            }
+            return "";
         }
 
         private Dictionary<string, object> ActiveQuestion(Dictionary<string, object> values)
@@ -2461,6 +2655,194 @@ namespace DshRelay
             if (source == null || !source.ContainsKey(key)) return false;
             object value = source[key];
             return value is bool && (bool)value;
+        }
+
+        // ------------------------------------------------------- 事件流与待答提问
+
+        /// <summary>一条来自事件流的待答提问（前台 open 状态）。</summary>
+        private class PendingAsk
+        {
+            public string CallId;
+            public string EventId;
+            public string SessionId;
+            public long At;
+            public List<object> Questions;
+        }
+
+        /// <summary>一条来自事件流的待审批请求。</summary>
+        private class PendingApproval
+        {
+            public string EventId;
+            public string SessionId;
+            public string ToolName;
+            public string CallId;
+            public string Reason;
+            public long At;
+        }
+
+        /// <summary>待答提问与审批的有效期：超过后只能靠投影里的 continued 记录补答。</summary>
+        private const long EventWindowMs = 10L * 60 * 1000;
+
+        /// <summary>
+        /// 处理一帧事件流。
+        ///
+        /// 提问帧的关键特征（实测）：**不带 callId**，只有 eventId + agentId + questions。
+        /// 因此这里用 eventId 兼作条目标识；回填时 DSH 只按 clientId+eventId 关联。
+        /// </summary>
+        private void OnEventFrame(Dictionary<string, object> frame)
+        {
+            string type = GetString(frame, "type");
+            string eventName = GetString(frame, "event");
+
+            if (type == "waterfall" && eventName == "user-questions/request")
+            {
+                string eventId = GetString(frame, "eventId");
+                if (eventId.Length == 0) return;
+                var request = frame.ContainsKey("request") ? frame["request"] as Dictionary<string, object> : null;
+                var questions = ListField(request, "questions");
+                string callId = GetString(request, "callId");
+                if (callId.Length == 0) callId = eventId;
+
+                var ask = new PendingAsk();
+                ask.CallId = callId;
+                ask.EventId = eventId;
+                ask.SessionId = GetString(frame, "agentId");
+                ask.At = NowMs();
+                ask.Questions = questions ?? new List<object>();
+                lock (eventsGate)
+                {
+                    pendingAsks[callId] = ask;
+                    PruneEventState();
+                }
+                // 内容缓存要清：这个会话的 question 字段刚刚出现了。
+                InvalidateSession(ask.SessionId);
+                log("收到提问（会话 " + ask.SessionId + "）");
+                return;
+            }
+
+            if (type == "waterfall" && eventName == "approval/request")
+            {
+                string eventId = GetString(frame, "eventId");
+                if (eventId.Length == 0) return;
+                var request = frame.ContainsKey("request") ? frame["request"] as Dictionary<string, object> : null;
+                var approval = new PendingApproval();
+                approval.EventId = eventId;
+                approval.SessionId = GetString(frame, "agentId");
+                approval.ToolName = GetString(request, "toolName");
+                approval.CallId = GetString(request, "callId");
+                approval.Reason = GetString(request, "reason");
+                approval.At = NowMs();
+                lock (eventsGate)
+                {
+                    pendingApprovals[eventId] = approval;
+                    PruneEventState();
+                }
+                return;
+            }
+
+            if (type == "cancel")
+            {
+                string eventId = GetString(frame, "eventId");
+                if (eventId.Length == 0) return;
+                lock (eventsGate)
+                {
+                    pendingApprovals.Remove(eventId);
+                    var stale = new List<string>();
+                    foreach (var pair in pendingAsks) if (pair.Value.EventId == eventId) stale.Add(pair.Key);
+                    foreach (string key in stale) pendingAsks.Remove(key);
+                }
+                return;
+            }
+
+            // 会话新建 / 运行状态翻转：直接更新索引，省掉一次 9 秒的全量拉取。
+            if (type == "emit") ApplySessionEvent(frame);
+        }
+
+        /// <summary>清掉过期的待答记录，避免长期运行后无限增长。</summary>
+        private void PruneEventState()
+        {
+            long now = NowMs();
+            var staleAsks = new List<string>();
+            foreach (var pair in pendingAsks) if (now - pair.Value.At > EventWindowMs) staleAsks.Add(pair.Key);
+            foreach (string key in staleAsks) pendingAsks.Remove(key);
+            var staleApprovals = new List<string>();
+            foreach (var pair in pendingApprovals) if (now - pair.Value.At > EventWindowMs) staleApprovals.Add(pair.Key);
+            foreach (string key in staleApprovals) pendingApprovals.Remove(key);
+        }
+
+        /// <summary>
+        /// 用事件流就地更新会话索引。
+        ///
+        /// `api-session/added` 推来的条目与 `session/list` 的一项同构，就地替换即可；
+        /// `api-session/status` 只带 sessionId 与 running，改一下标志位就行。
+        /// </summary>
+        private void ApplySessionEvent(Dictionary<string, object> frame)
+        {
+            string eventName = GetString(frame, "event");
+            var args = ListField(frame, "args");
+            if (args == null || args.Count == 0) return;
+
+            if (eventName == "api-session/added")
+            {
+                var item = args[0] as Dictionary<string, object>;
+                if (item == null) return;
+                string sessionId = GetString(item, "sessionId");
+                if (sessionId.Length == 0) return;
+                lock (sharedGate)
+                {
+                    if (sharedItems == null) return;
+                    var fresh = NormalizeSession(item);
+                    for (int i = 0; i < sharedItems.Count; i += 1)
+                    {
+                        var existing = sharedItems[i] as Dictionary<string, object>;
+                        if (existing == null) continue;
+                        if (GetString(existing, "id") != sessionId) continue;
+                        sharedItems[i] = fresh;
+                        return;
+                    }
+                    sharedItems.Add(fresh);
+                }
+                return;
+            }
+
+            if (eventName == "api-session/status")
+            {
+                string sessionId = args[0] == null ? "" : Convert.ToString(args[0]);
+                bool running = args.Count > 1 && args[1] is bool && (bool)args[1];
+                if (sessionId.Length == 0) return;
+                lock (sharedGate)
+                {
+                    if (sharedItems == null) return;
+                    foreach (var raw in sharedItems)
+                    {
+                        var entry = raw as Dictionary<string, object>;
+                        if (entry == null || GetString(entry, "id") != sessionId) continue;
+                        entry["running"] = running;
+                        return;
+                    }
+                }
+            }
+        }
+
+        /// <summary>当前所有待答提问（事件流来源 + 投影来源合并后）。</summary>
+        private List<object> EventPendingAsks()
+        {
+            var list = new List<object>();
+            lock (eventsGate)
+            {
+                foreach (var pair in pendingAsks)
+                {
+                    var ask = pair.Value;
+                    var entry = new Dictionary<string, object>();
+                    entry["sessionId"] = ask.SessionId;
+                    entry["callId"] = ask.CallId;
+                    entry["eventId"] = ask.EventId;
+                    entry["state"] = "open";
+                    entry["questions"] = CompactQuestions(ask.Questions);
+                    list.Add(entry);
+                }
+            }
+            return list;
         }
     }
 }
