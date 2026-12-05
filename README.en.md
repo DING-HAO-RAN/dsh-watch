@@ -6,7 +6,7 @@ Read and drive [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harnes
 
 With DSH running on your PC and the watch or phone connected to it, you can look any time to see how far the AI has got:
 
-- Browse every **session** by **project**, tap in to read the conversation
+- Browse every **session** by **workspace**, **time** or **run state** — whatever is running stays on top — and tap in to read the conversation
 - Expand **tool calls** to see which files each step read, which commands it ran, and what came back
 - Expand **thinking** to see what the model reasoned before answering
 - **Send messages**, stop generation, scroll back through history
@@ -180,7 +180,8 @@ The watch can only open **files that actually appeared in that session** — the
 
 | What you want | How |
 |---|---|
-| See your projects | The app opens on the project list; tap a project to see its sessions |
+| See your projects | The app opens on the grouped list; tap a group to see its sessions |
+| Change how sessions are grouped | On the grouped list swipe left → "Grouping": cycle through **workspace**, **by time** (today / yesterday / last 7 days / last 30 days / older) and **by run state** (running / finished); the choice is remembered |
 | Read a conversation | Tap a session card; it opens at the newest content |
 | See the AI's reasoning | Each reply has "Thinking ▸" above it; tap to read the reasoning behind that reply |
 | See each operation | Tool calls between two replies collapse into one group (labelled "N items"); tap once for the list, then tap an entry for its arguments and result |
@@ -266,7 +267,8 @@ For changes that affect UI behavior, also walk through the real entry points on 
 
 - **Authentication**: DSH's `/api` only accepts the `dsh-auth-<hash>` cookie it issued. The relay reads the signing secret from `~/.dsh/.credentials.yaml` and signs a ticket for `127.0.0.1:<port>` with the same algorithm, so it can call DSH legitimately without modifying it. The lifetime must not exceed DSH's `cookieMaxAgeDays` (30 days by default).
 - **Finding DSH automatically**: the desktop app looks for the `.dsh` config directory in this order — location of the running DSH process → user home → common install paths → other drive letters — and probes a few common ports; both have to match before it reports success. When it fails it says why (not installed / not running / credentials unreadable).
-- **Questions run on two channels**: a question still waiting (`open`) is delivered only over the WebSocket `$events` stream and **carries no callId**, so it has to be answered through `$events/result` keyed by `eventId`; a question that has timed out and been suspended (`continued`) goes through the `userQuestions/answer` RPC. The relay picks the channel itself.
+- **Usable the moment it starts**: the session index (around 900 entries) is written to disk as a snapshot and read back at startup, so the list is served immediately while a refresh against DSH runs in the background. The first list on a cold start drops from about 9 seconds to a few hundred milliseconds, then tens of milliseconds. **The snapshot is only a cache** — if it cannot be read or is in an unknown format it is ignored and the next request goes straight to DSH.
+- **Questions run on two channels**: a question still waiting (`open`) is delivered only over the WebSocket `$events` stream and **carries no callId**, so it has to be answered through `$events/result` keyed by `eventId`; a question that has timed out and been suspended (`continued`) goes through the `userQuestions/answer` RPC. The relay picks the channel itself. The desktop build keeps that stream open too — previously only the command-line relay had it, which showed up as "the question is clearly there but the watch never sees it".
 - **Recovering missed questions**: DSH replays all pending events when a new client attaches to the event stream, so when "a session is running but no question appears", the relay reconnects the stream once to fill the gap.
 - **Trimming**: the relay keeps only human messages, assistant text and tool steps, truncates long text, and only then hands it to the watch. Session events carry a lot of system-injected `user/message` entries (time context, memory snapshots, instructions); only those whose `source.kind` is `user` / `user-question-reply` are real human messages.
 - **LAN discovery**: every 2 seconds the relay broadcasts a JSON line (`{service, port, name}`) to UDP port 19391; the watch fills in the address as soon as it hears one. When broadcast is unreliable you can still type the address. UDP broadcast rather than mDNS, so the watch pulls in no dependencies.
@@ -306,6 +308,7 @@ For changes that affect UI behavior, also walk through the real entry points on 
 │   │   ├── app.manifest        DPI awareness manifest (sharp on HiDPI)
 │   │   ├── RelayServer.cs      relay service
 │   │   ├── DshClient.cs        DSH authentication and RPC
+│   │   ├── DshEventStream.cs   DSH event stream (questions, incremental sessions)
 │   │   ├── DshLocator.cs       locate local DSH and credentials
 │   │   ├── Steps.cs            session data trimming
 │   │   ├── PublicTunnel.cs     cloudflared public tunnel

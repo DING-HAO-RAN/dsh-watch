@@ -92,6 +92,8 @@
 - **会话内容缓存必须按 `asOfSeq` 做键，不能按「是否 running」猜 TTL**：会话刚发完消息、DSH 还没把 running 翻过来时，会命中「空闲」长缓存，用户看不到自己刚发的那句话（实测踩过）。projections 只需 5ms 且永远反映最新状态，真正昂贵的是 `session/page`（一次拉回 300KB~1.5MB）。做法是：便宜的每次问，昂贵的按 asOfSeq 命中。
 - **发送/取消/答题/重命名后必须同时做三件事**：让列表缓存失效、清掉该会话的内容缓存、在接下来几秒内把该会话当作运行中（乐观更新）。少任何一件，用户都会看到「发完消息界面没反应」。
 - **启动时必须预热**（node：`relay.warmup()`；C#：`relay.Warmup()`）：否则中继刚启动时第一次打开列表要等 3 秒以上。预热前冷启动首请求 3.5 秒，预热后 4 毫秒。
+- **会话索引要落盘成快照**（`session-index.json`，与 `relay-settings.json` 同目录）：预热解决不了「刚启动那一下」，因为缓存是空的。现在启动时直接读回快照（约 900 条）先服务列表，同时把 `sessionCacheAt` 置 0 让下一次请求立刻后台回源。实测冷启动首请求从 9.2 秒降到 289 ms。**快照只是缓存**：读失败或格式不认一律忽略；写盘 15 秒节流。
+- **`/api/session` 绝不能 `await sessionIndex()`**：没有快照时那是 9 秒等待，表现就是「点开会话转圈很久」。走 `sessionSummary()`——有缓存就查，没缓存**不等待**，只触发后台刷新。
 - 刷新失败时**保留旧数据并退避 5 秒**，不要清空：DSH 重启的瞬间列表会报错，清空会让手表看到一片空白。
 
 ## 手机端（phone/）
@@ -143,7 +145,12 @@
 - 一元 RPC：`POST /api/<namespace>/<method>`（斜杠分隔），信封 `{type:"client-request",rpcId,method,payload:{args}}`，应答 `{type:"server-response",rpcId,result:{ok,value|error}}`。
 - 参数名不统一，新增端点必须先核对 descriptor：`session/list` 用 `_request`；`session/page|prompt|create|cancel|projections` 用 `request`；`userQuestions/answer` 的 `agentId` 在 args 顶层。`tests/check-protocol.mjs` 覆盖了这些。
 - 提问有两条通道：`open` 状态只经 WebSocket `$events` 流下发且**不带 callId**，必须用 `$events/result` 按 `clientId+eventId` 回填；`continued` 状态才用 `userQuestions/answer`。中继按情况自动选路，不要把两条合并成一条。
+- **桌面版也必须维护事件流**（[DshEventStream.cs](<desktop/src/DshEventStream.cs>)，`ClientWebSocket` 长连）。以前只有 node 版有，C# 版注释写着「桌面版应用不必处理它」——那是错的，表现为「DSH 里明明有提问，手表上就是看不到」，因为 `open` 状态的提问根本不在 HTTP 投影里。三条不能省的实现细节：
+  1. 帧解析必须按 `EndOfMessage` 拼分片，DSH 会拆大帧；
+  2. `Resolve` 必须用**同一条流的 `ClientId`**，`Refresh()` 会换 clientId 使正在等待的提问失效，因此不能频繁调用；
+  3. 握手 cookie 复用 `DshClient.CookieHeader()`（因此它是 `public`）。
 - DSH 在新客户端接入事件流时会重放所有待处理事件；中继据此在「有会话运行但看不到提问」时重连补齐。
+- 事件流同时推 `emit/api-session/added`（条目与 `session/list` 同构）与 `emit/api-session/status`（`[sessionId, running]`），中继用它们增量维护会话索引（node：`applySessionEvent`；C#：`ApplySessionEvent`），不要为这两个字段再拉一次列表。
 - 会话事件里混有大量系统注入的 `user/message`（时间上下文、记忆快照、指令），只保留 `source.kind` 为 `user` / `user-question-reply` 的才是真人消息。
 
 ## 子智能体与计划任务
@@ -191,6 +198,8 @@
 - **展开状态必须记在 `openGroups` / `openRows` 里**（键为 `groupKey` 拼组内下标）。界面是重建整屏刷新，展开状态若只存在于视图上，会话页每 4 秒一次的刷新就会把用户刚点开的详情缩回去——这正是「点了展开却看不到内容」。还原走 `restoreCollapsed` 直接设可见性、不走动画，否则整屏重建时每张卡片都闪一遍。
 - 收组监听器只挂标题、摘要与「展开/收起」提示三处，**不要挂整张卡片**：清单区域必须留给单条明细，否则「点这一条」被卡片抢走，变成把整组收起来。清单行整行可点（`rowBox`，`minHeight 48dp`），只挂标题那一小块时点行内空白同样会落到卡片上。
 - 模型选择页三级（供应商 → 模型 → 推理强度）共用 `currentChoice()`：按「会话用量 → 会话摘要 → 目录 default」依次取值，都不存在时不臆造模型名。`usage` 为空（新建会话还没产生回复）时前两者都没有，靠 `Api.parseModelDefault` 兜底。
+- **列表分组有三种方式**（`Store.listMode()`，默认 `workspace`）：按工作区、按时间（今天/昨天/最近 7 天/最近 30 天/更早，按**本机 0 点**分档）、按进行状态（进行中/已完成，`active = running || waiting`）。分组由 `groupSessions(mode)` 统一产出，`renderProjectList()` 与 `renderProjectSessions()` 都从它取，不要在别处再写一套分组。**组与组内会话一律按 `waiting > running > updatedAt` 排序**，正在跑的排最前面。
+- **切换分类必须清 `currentProject`**：旧组名在新视图里不存在，留着会显示空页。切换后 `resetScroll()` 再 `showSessionList()`。
 - 长路径会占满圆屏，展示前一律经 `shortenPaths` / `shortPath` 压成末两段。
 - **主题靠「可变静态字段」实现，不是重建 View**：[WatchUi](<app/src/main/java/cn/dsh/watch/WatchUi.java>) 的 `BG`/`FG`/`ACCENT` 等都是 `static`（非 final），`applyTheme()` 一次性换掉整组；`Theme` 只负责给出深/浅两套语义色。全项目九十余处 `WatchUi.BG` 这类引用因此一行都不用改。**不要把这些字段改回 final**，也不要让界面代码自己去判断主题色——那会把配色散到几十个地方。切换后重绘整屏即可生效，`onCreate` 里必须在建页面**之前**应用。
 - **圆屏优化是可关的开关**（`WatchUi.roundOptimized`，默认 true，与既有效果完全一致）：关闭时 `page()` 不再按内接矩形留 15%/18%，改用 `dp(8)` 常规边距，方屏设备能把整屏用满。判断条件同时要求「用户开着这个开关」和「系统报告是圆屏」，两者缺一都走方屏分支。
