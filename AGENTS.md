@@ -171,6 +171,7 @@
   3. 用 JDK 的 `jar` 工具把 dex 追加进包——受限语言模式下不可用 .NET 的 ZipFile。
 - `build.ps1` 会逐个核对 `MainActivity` / `WatchUi` / `WatchUi$Page` / `Store` / `Api` / `Discovery` / `Theme` / `CodeView` 八个 class 是否存在，这是拦截「类漏编」的最小门禁。新增顶层类时要同步加进这份清单，否则新类漏编只会在手表上表现为 `NoClassDefFoundError`。
 - 本机可用的 Android SDK 在 `D:\AndroidToolboxEnv\sdk`（`platforms` + `build-tools/35.0.0`），JDK 用 DSH 自带的 `jbr`；两者都用环境变量传入，别写进仓库。
+- **调用构建脚本一律显式传 `-WorkRoot`**：经 `cmd /c ... powershell -File` 这种方式调用时 `$PSScriptRoot` 为空，`build-app.ps1` 会报 `Split-Path : Cannot bind argument to parameter 'Path' because it is an empty string`。工作目录含中文或特殊字符时也只走这条 `cmd /c` 路径，直接用 shell 调用会被引号解析吃掉。
 
 ## 界面
 
