@@ -477,6 +477,7 @@ final class Store {
     private static final String KEY_THEME = "theme";
     private static final String KEY_ROUND = "roundOptimized";
     private static final String KEY_DEVICE_ID = "deviceId";
+    private static final String KEY_LIST_MODE = "listMode";
 
     /** 界面主题名（dark / light）。默认深色。 */
     String theme() {
@@ -495,6 +496,22 @@ final class Store {
 
     void setRoundOptimized(boolean enabled) {
         prefs.edit().putBoolean(KEY_ROUND, enabled).apply();
+    }
+
+    /**
+     * 会话列表的分类方式：workspace（按工作区）/ time（按时间）/ status（按进行状态）。
+     *
+     * 默认「按工作区」——多数人的会话天然按项目分开，这是信息量最大的一种排法。
+     */
+    String listMode() {
+        String value = prefs.getString(KEY_LIST_MODE, "");
+        if ("time".equals(value) || "status".equals(value)) return value;
+        return "workspace";
+    }
+
+    void setListMode(String mode) {
+        String normalized = "time".equals(mode) || "status".equals(mode) ? mode : "workspace";
+        prefs.edit().putString(KEY_LIST_MODE, normalized).apply();
     }
 
     /**

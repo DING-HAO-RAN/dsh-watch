@@ -1209,23 +1209,38 @@ public class MainActivity extends Activity {
         render(page);
     }
 
-    /** 首屏：按项目分组，点进去看该项目的会话。 */
+    /**
+     * 首屏：按当前分类方式显示。
+     *
+     * 三种分类共用同一个「分组 + 点进去看会话」的骨架，差别只在分组键与排序：
+     * - workspace：按工作目录分组，组名是目录最后一段；
+     * - time：按「今天 / 昨天 / 本周 / 本月 / 更早」分组；
+     * - status：按「进行中 / 已完成」分组，进行中的排在最前面。
+     *
+     * 无论哪种分类，**正在运行与等待回答的组一律置顶**——手表第一屏只有几条，
+     * 用户最关心的是「哪件事还在跑」。
+     */
     private void renderProjectList(WatchUi.Page page) {
-        ui.heading(page, "项目", loadingSession ? "正在刷新…" : "点一个项目看它的会话");
+        String mode = store.listMode();
+        String title = "workspace".equals(mode) ? "工作区" : ("time".equals(mode) ? "按时间" : "进行状态");
+        ui.heading(page, title, loadingSession ? "正在刷新…" : "点一组看它的会话");
 
         if (pending.size() > 0) {
             ui.add(page, pendingNotice(), 0, 10);
         }
 
-        if (projects.isEmpty()) {
-            ui.add(page, ui.text(loadingSession ? "正在载入…" : "没有可显示的项目", 13, WatchUi.MUTED), 0, 10);
+        List<Api.Project> groups = groupSessions(mode);
+
+        if (groups.isEmpty()) {
+            ui.add(page, ui.text(loadingSession ? "正在载入…" : "没有可显示的会话", 13, WatchUi.MUTED), 0, 10);
         }
 
-        for (Api.Project project : projects) {
+        for (Api.Project project : groups) {
             String subtitle = project.sessions.size() + " 个会话";
             if (project.waiting > 0) subtitle = "待回答 · " + subtitle;
             else if (project.running > 0) subtitle = "运行中 · " + subtitle;
-            View row = ui.row(project.project, subtitle + " · " + Api.relativeTime(project.updatedAt), () -> {
+            if (project.updatedAt > 0) subtitle = subtitle + " · " + Api.relativeTime(project.updatedAt);
+            View row = ui.row(project.project, subtitle, () -> {
                 currentProject = project.project;
                 resetScroll();
                 showSessionList();
@@ -1245,6 +1260,105 @@ public class MainActivity extends Activity {
         ui.add(page, ui.button("断开连接", false, this::disconnect), 0, 0);
     }
 
+    /**
+     * 按当前分类方式把会话切成组。
+     *
+     * 返回的 Api.Project 只是复用「组名 + 会话列表 + 计数」这个结构，并不是真实项目。
+     */
+    private List<Api.Project> groupSessions(String mode) {
+        List<Api.Project> groups = new ArrayList<>();
+        if ("time".equals(mode)) {
+            groups = groupByTime();
+        } else if ("status".equals(mode)) {
+            groups = groupByStatus();
+        } else {
+            groups.addAll(projects);
+            // 工作区视图里同样把有事的组提到前面，其余保持按最近活动排序。
+            sortGroupsRunningFirst(groups);
+        }
+        return groups;
+    }
+
+    /** 按最近活动时间分档。 */
+    private List<Api.Project> groupByTime() {
+        long now = System.currentTimeMillis();
+        // 以本机时区的「今天 0 点」为基准，跨零点后分组自然跟着变。
+        java.util.Calendar midnight = java.util.Calendar.getInstance();
+        midnight.set(java.util.Calendar.HOUR_OF_DAY, 0);
+        midnight.set(java.util.Calendar.MINUTE, 0);
+        midnight.set(java.util.Calendar.SECOND, 0);
+        midnight.set(java.util.Calendar.MILLISECOND, 0);
+        long todayStart = midnight.getTimeInMillis();
+        long day = 24L * 60 * 60 * 1000;
+
+        String[] names = new String[] { "今天", "昨天", "最近 7 天", "最近 30 天", "更早" };
+        Api.Project[] buckets = new Api.Project[names.length];
+        for (int i = 0; i < names.length; i++) {
+            Api.Project group = new Api.Project();
+            group.project = names[i];
+            buckets[i] = group;
+        }
+        for (Api.Session session : sessions) {
+            int index;
+            if (session.updatedAt >= todayStart) index = 0;
+            else if (session.updatedAt >= todayStart - day) index = 1;
+            else if (session.updatedAt >= todayStart - 6 * day) index = 2;
+            else if (session.updatedAt >= todayStart - 29 * day) index = 3;
+            else index = 4;
+            Api.Project bucket = buckets[index];
+            bucket.sessions.add(session);
+            if (session.running) bucket.running += 1;
+            if (session.waiting) bucket.waiting += 1;
+            if (session.updatedAt > bucket.updatedAt) bucket.updatedAt = session.updatedAt;
+        }
+        List<Api.Project> groups = new ArrayList<>();
+        for (Api.Project bucket : buckets) {
+            if (bucket.sessions.isEmpty()) continue;
+            bucket.sessions.sort((a, b) -> Long.compare(b.updatedAt, a.updatedAt));
+            groups.add(bucket);
+        }
+        sortGroupsRunningFirst(groups);
+        return groups;
+    }
+
+    /**
+     * 按「进行中 / 已完成」分两档，进行中排在最前面。
+     *
+     * 「进行中」包含正在生成与等待回答两种状态——对用户来说两者都是「还没结束、
+     * 需要我看一眼」；「已完成」是空闲且没有待答问题。
+     */
+    private List<Api.Project> groupByStatus() {
+        Api.Project running = new Api.Project();
+        running.project = "进行中";
+        Api.Project done = new Api.Project();
+        done.project = "已完成";
+        for (Api.Session session : sessions) {
+            boolean active = session.running || session.waiting;
+            Api.Project bucket = active ? running : done;
+            bucket.sessions.add(session);
+            if (session.running) bucket.running += 1;
+            if (session.waiting) bucket.waiting += 1;
+            if (session.updatedAt > bucket.updatedAt) bucket.updatedAt = session.updatedAt;
+        }
+        List<Api.Project> groups = new ArrayList<>();
+        for (Api.Project bucket : new ArrayList<>(java.util.Arrays.asList(running, done))) {
+            if (bucket.sessions.isEmpty()) continue;
+            bucket.sessions.sort((a, b) -> Long.compare(b.updatedAt, a.updatedAt));
+            groups.add(bucket);
+        }
+        return groups;
+    }
+
+    /** 把「有待答 / 有运行中」的组提到前面，组间其余顺序保持不变。 */
+    private static void sortGroupsRunningFirst(List<Api.Project> groups) {
+        java.util.Collections.sort(groups, (a, b) -> {
+            int left = (a.waiting > 0 ? 2 : 0) + (a.running > 0 ? 1 : 0);
+            int right = (b.waiting > 0 ? 2 : 0) + (b.running > 0 ? 1 : 0);
+            if (left != right) return right - left;
+            return Long.compare(b.updatedAt, a.updatedAt);
+        });
+    }
+
     /** 「全部会话」用一个不与真实项目名冲突的哨兵值表示。 */
     private static final String ALL_SESSIONS = "\u0000all";
 
@@ -1255,10 +1369,22 @@ public class MainActivity extends Activity {
         if (all) {
             visible.addAll(sessions);
         } else {
-            for (Api.Session session : sessions) {
-                if (currentProject.equals(session.project)) visible.add(session);
+            // 组名可能来自「按时间」「进行状态」两种分类，按当前分类重新分组取会话，
+            // 否则点进「今天」会得到空列表。
+            for (Api.Project group : groupSessions(store.listMode())) {
+                if (!currentProject.equals(group.project)) continue;
+                visible.addAll(group.sessions);
+                break;
             }
         }
+        // 会话列表里也把「正在跑 / 等我回答」的排到最前面：
+        // 组内可能有几十个会话，按更新时间排会让正在跑的那个沉到中间。
+        java.util.Collections.sort(visible, (a, b) -> {
+            int left = (a.waiting ? 2 : 0) + (a.running ? 1 : 0);
+            int right = (b.waiting ? 2 : 0) + (b.running ? 1 : 0);
+            if (left != right) return right - left;
+            return Long.compare(b.updatedAt, a.updatedAt);
+        });
         String subtitle = all ? "全部 " + visible.size() + " 个" : visible.size() + " 个会话";
         ui.heading(page, all ? "全部会话" : currentProject, loadingSession ? "正在刷新…" : subtitle);
 
@@ -1267,7 +1393,7 @@ public class MainActivity extends Activity {
         }
 
         if (visible.isEmpty()) {
-            ui.add(page, ui.text("这个项目下没有会话", 13, WatchUi.MUTED), 0, 10);
+            ui.add(page, ui.text("这里没有会话", 13, WatchUi.MUTED), 0, 10);
         }
 
         for (Api.Session session : visible) {
@@ -1287,7 +1413,7 @@ public class MainActivity extends Activity {
             ui.add(page, row, 0, 7);
         }
 
-        ui.add(page, ui.button("返回项目", false, () -> {
+        ui.add(page, ui.button("返回分组", false, () -> {
             currentProject = "";
             resetScroll();
             showSessionList();
@@ -1940,7 +2066,7 @@ public class MainActivity extends Activity {
             renderSession("");
         }));
         items.add(new MenuItem("设置", "连接地址与配对", this::showConnect));
-        items.add(new MenuItem("subagents".equals(sessionReturnTo) ? "返回子任务" : "返回项目",
+        items.add(new MenuItem("subagents".equals(sessionReturnTo) ? "返回子任务" : "返回列表",
                 "回到上一级列表", this::backToList));
         return items;
     }
@@ -1949,13 +2075,17 @@ public class MainActivity extends Activity {
     private List<MenuItem> menuForProjects() {
         List<MenuItem> items = new ArrayList<>();
         items.add(new MenuItem("新建会话", "在这台电脑上开一个新会话", this::createSession));
-        items.add(new MenuItem("全部会话", "不按项目分组", () -> {
+        // 分类方式：三种视图都在这一个入口里循环切换，选中后记住偏好。
+        String mode = store.listMode();
+        String current = "workspace".equals(mode) ? "按工作区" : ("time".equals(mode) ? "按时间" : "按进行状态");
+        items.add(new MenuItem("分类方式", "当前：" + current + "（点一下换一种）", this::cycleListMode));
+        items.add(new MenuItem("全部会话", "不分组，看所有会话", () -> {
             currentProject = ALL_SESSIONS;
             resetScroll();
             showSessionList();
         }));
         if (!currentProject.isEmpty() && !ALL_SESSIONS.equals(currentProject)) {
-            items.add(new MenuItem("返回项目", "回到项目列表", () -> {
+            items.add(new MenuItem("返回分组", "回到分组列表", () -> {
                 currentProject = "";
                 resetScroll();
                 showSessionList();
@@ -1967,6 +2097,19 @@ public class MainActivity extends Activity {
         items.add(new MenuItem("设置", "连接地址与配对", this::showConnect));
         items.add(new MenuItem("断开连接", "清除配对，重新配一次", this::disconnect));
         return items;
+    }
+
+    /** 循环切换分类方式：工作区 → 时间 → 进行状态 → 工作区。 */
+    private void cycleListMode() {
+        String mode = store.listMode();
+        String next = "workspace".equals(mode) ? "time" : ("time".equals(mode) ? "status" : "workspace");
+        store.setListMode(next);
+        // 换分类后原来选中的组名在新视图里不存在，必须退回分组层。
+        currentProject = "";
+        resetScroll();
+        showSessionList();
+        String name = "workspace".equals(next) ? "按工作区" : ("time".equals(next) ? "按时间" : "按进行状态");
+        showToast("分类：" + name);
     }
 
     /**
