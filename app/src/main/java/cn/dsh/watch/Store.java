@@ -379,6 +379,25 @@ final class Store {
         }
     }
 
+    /** 退出远程账号时清掉所有 remote 主机记录，旧中继设备也不再显示。 */
+    void forgetRemoteDevices() {
+        List<Device> list = devices();
+        boolean currentWasRemote = false;
+        List<Device> kept = new ArrayList<>();
+        for (Device item : list) {
+            if (item.isRemote()) {
+                if (item.base.equals(base())) currentWasRemote = true;
+            } else {
+                kept.add(item);
+            }
+        }
+        saveDevices(kept);
+        if (currentWasRemote) {
+            prefs.edit().remove(KEY_BASE).remove(KEY_TOKEN)
+                    .remove(KEY_LAST_SESSION).remove(KEY_LAST_SESSION_TITLE).apply();
+        }
+    }
+
     // ------------------------------------------------------------ 当前设备（原有语义）
 
     /** 中继地址（形如 host:port 或 https://host）。 */

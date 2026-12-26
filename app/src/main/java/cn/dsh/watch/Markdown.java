@@ -173,7 +173,9 @@ final class Markdown {
                 int end = text.indexOf(marker, i + 2);
                 if (end > i) {
                     int start = out.length();
-                    out.append(text, i + 2, end);
+                    String strong = text.substring(i + 2, end);
+                    if (strong.contains("](")) appendInline(out, strong, baseColor, accentColor, codeBackground);
+                    else out.append(strong);
                     out.setSpan(new StyleSpan(Typeface.BOLD), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                     i = end + 2;
                     continue;
@@ -202,14 +204,16 @@ final class Markdown {
                 }
             }
 
-            // 链接：只显示文字，URL 在手表上没法点开，留着反而占位置。
+            // 保留原地址，交给对话视图决定如何打开。
             if (c == '[') {
                 int labelEnd = text.indexOf(']', i + 1);
                 if (labelEnd > i && labelEnd + 1 < n && text.charAt(labelEnd + 1) == '(') {
-                    int urlEnd = text.indexOf(')', labelEnd + 2);
+                    int urlEnd = FileLinks.end(text, labelEnd + 2);
                     if (urlEnd > labelEnd) {
                         int start = out.length();
                         out.append(text, i + 1, labelEnd);
+                        if (out.length() > start) out.setSpan(new android.text.Annotation("href",
+                                text.substring(labelEnd + 2, urlEnd)), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                         out.setSpan(new ForegroundColorSpan(accentColor), start, out.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
                         i = urlEnd + 1;
                         continue;

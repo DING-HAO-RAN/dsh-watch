@@ -1,18 +1,45 @@
 package cn.dsh.remote;
 
 import java.math.BigInteger;
+import java.security.GeneralSecurityException;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * ChaCha20-Poly1305 AEAD（RFC 8439）。
  *
- * Android 从 API 28 才有 ChaCha20-Poly1305 的 JCE 提供者，手表常跑 API 26/27；
- * 自己实现可以保证所有设备一致，也避免依赖厂商裁剪过的加密提供者。
- *
- * Poly1305 用 BigInteger 实现：正确性优先，每次 AEAD 只有几十次 130 位运算，
- * 在手表上实测开销可忽略；分段位运算版本容易在进位处理上出错。
+ * 大响应优先使用平台实现。API 26/27 及裁剪过的系统可能只有纯 Java 路径可用。
  */
 public final class ChaCha20Poly1305 {
     private ChaCha20Poly1305() {}
+
+    private static final String PLATFORM = platformAlgorithm();
+
+    private static String platformAlgorithm() {
+        for (String name : new String[]{"ChaCha20-Poly1305", "ChaCha20/Poly1305/NoPadding"}) {
+            try {
+                Cipher.getInstance(name);
+                return name;
+            } catch (GeneralSecurityException ignored) { }
+        }
+        return null;
+    }
+
+    private static byte[] platform(int mode, byte[] key, byte[] nonce, byte[] aad, byte[] input) {
+        if (PLATFORM == null) return null;
+        Cipher cipher;
+        try {
+            cipher = Cipher.getInstance(PLATFORM);
+            cipher.init(mode, new SecretKeySpec(key, "ChaCha20"), new IvParameterSpec(nonce));
+        } catch (GeneralSecurityException unsupported) { return null; }
+        try {
+            if (aad.length > 0) cipher.updateAAD(aad);
+            return cipher.doFinal(input);
+        } catch (GeneralSecurityException error) {
+            throw new IllegalArgumentException("AEAD verification failed", error);
+        }
+    }
 
     public static final int KEY_BYTES = 32;
     public static final int NONCE_BYTES = 12;
@@ -27,6 +54,8 @@ public final class ChaCha20Poly1305 {
         requireLength(nonce, NONCE_BYTES, "nonce");
         if (aad == null) aad = new byte[0];
         if (plaintext == null) plaintext = new byte[0];
+        byte[] result = platform(Cipher.ENCRYPT_MODE, key, nonce, aad, plaintext);
+        if (result != null) return result;
 
         int[] base = initialState(key, nonce);
         int[] block = new int[16];
@@ -58,6 +87,8 @@ public final class ChaCha20Poly1305 {
         requireLength(nonce, NONCE_BYTES, "nonce");
         if (aad == null) aad = new byte[0];
         if (sealed == null || sealed.length < TAG_BYTES) throw new IllegalArgumentException("密文短于 tag 长度");
+        byte[] result = platform(Cipher.DECRYPT_MODE, key, nonce, aad, sealed);
+        if (result != null) return result;
 
         int cipherLength = sealed.length - TAG_BYTES;
         byte[] ciphertext = Bytes.slice(sealed, 0, cipherLength);

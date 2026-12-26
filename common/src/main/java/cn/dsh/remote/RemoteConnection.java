@@ -54,6 +54,8 @@ public final class RemoteConnection {
     private volatile boolean closed;
     private volatile String closeReason = "";
     private final Object connectSignal = new Object();
+    /** Noise 的发送 nonce 必须与 relay 帧的实际发送顺序一致，多线程并发调用时尤其重要。 */
+    private final Object sendLock = new Object();
 
     private final Map<String, PendingCall> pending = new HashMap<String, PendingCall>();
     private final Object pendingLock = new Object();
@@ -154,42 +156,7 @@ public final class RemoteConnection {
 
     /** 发一个一元 RPC，返回 result 对象（含 ok/value 或 ok/error）。 */
     public JSONObject call(String method, JSONObject params, long timeoutMs) throws Exception {
-        if (!isReady()) throw new IOException("连接尚未就绪");
-        String id = UUID.randomUUID().toString();
-        PendingCall entry = new PendingCall(id);
-        synchronized (pendingLock) {
-            pending.put(id, entry);
-        }
-        JSONObject payload = new JSONObject();
-        payload.put("method", method);
-        payload.put("params", params == null ? new JSONObject() : params);
-        JSONObject message = new JSONObject();
-        message.put("v", PROTOCOL_VERSION);
-        message.put("id", id);
-        message.put("type", "rpc.request");
-        message.put("timestamp", System.currentTimeMillis());
-        message.put("payload", payload);
-        sendSecure(Bytes.utf8(message.toString()));
-
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        synchronized (entry) {
-            while (!entry.done && !closed && System.currentTimeMillis() < deadline) {
-                entry.wait(100);
-            }
-        }
-        synchronized (pendingLock) {
-            pending.remove(id);
-        }
-        if (entry.error != null) {
-            String code = entry.error.optString("code", "RPC_ERROR");
-            String text = entry.error.optString("message", "远程调用失败");
-            throw new RemoteException(code, text);
-        }
-        if (entry.result == null) {
-            if (closed) throw new IOException(closeReason.isEmpty() ? "远程连接已断开" : closeReason);
-            if (!entry.done) throw new IOException("远程调用超时：" + method);
-        }
-        return entry.result;
+        return callRaw(method, params == null ? new JSONObject() : params, timeoutMs);
     }
 
     /**
@@ -199,17 +166,50 @@ public final class RemoteConnection {
     public JSONObject harnessCall(String endpoint, JSONObject args, long timeoutMs) throws Exception {
         JSONObject inner = new JSONObject();
         inner.put("endpoint", endpoint);
+        if ("session/list".equals(endpoint)) inner.put("archivedFilter", "active");
         JSONObject payload = new JSONObject();
         payload.put("args", args == null ? new JSONObject() : args);
         inner.put("payload", payload);
-        try {
-            JSONObject result = callRaw("harness.remote.call", inner, timeoutMs);
-            return result == null ? new JSONObject() : result;
-        } catch (RemoteException error) {
-            // Host 在「响应过大」时不内联结果，必须改走分块传输重取。
-            if (!"RESPONSE_TOO_LARGE".equals(error.code())) throw error;
-            return callTransferred(inner, timeoutMs);
+        int retries = 0;
+        while (true) {
+            boolean tooLarge = false;
+            try {
+                JSONObject result = callRaw("harness.remote.call", inner, timeoutMs);
+                if (result == null) throw new IOException("未收到电脑端确认");
+                return result;
+            } catch (RemoteException error) {
+                // Host 在「响应过大」时不内联结果，必须改走分块传输重取。
+                if ("RESPONSE_TOO_LARGE".equals(error.code())) tooLarge = true;
+                else if (isRateLimited(error) && retries < 4) {
+                    retries = waitBeforeRetry(retries);
+                    continue;
+                } else throw error;
+            }
+            if (tooLarge) {
+                try {
+                    return callTransferred(inner, timeoutMs);
+                } catch (RemoteException error) {
+                    // 传输槽位被并发请求占满时 Host 返回 retryable RATE_LIMITED；
+                    // commit 失败后旧 transferId 已失效，因此整次分块请求退避后重做。
+                    if (isRateLimited(error) && retries < 4) {
+                        retries = waitBeforeRetry(retries);
+                        continue;
+                    }
+                    throw error;
+                }
+            }
         }
+    }
+
+    private static boolean isRateLimited(RemoteException error) {
+        return error != null && "RATE_LIMITED".equals(error.code());
+    }
+
+    private int waitBeforeRetry(int retries) throws Exception {
+        int next = retries + 1;
+        Thread.sleep(700L * next);
+        if (!isReady()) throw new IOException("远程连接在等待重试期间已断开");
+        return next;
     }
 
     /** 请求/响应超过安全通道上限时走 harness.remote.transfer.* 分块传输。 */
@@ -244,27 +244,7 @@ public final class RemoteConnection {
                 JSONObject inline = descriptor.optJSONObject("response");
                 return inline == null ? new JSONObject() : inline;
             }
-            int totalBytes = descriptor == null ? 0 : descriptor.optInt("totalBytes", 0);
-            int responseChunks = descriptor == null ? 0 : descriptor.optInt("totalChunks", 0);
-            if (totalBytes <= 0 || totalBytes > 288 * 1024 * 1024
-                    || responseChunks != (totalBytes + chunkBytes - 1) / chunkBytes) {
-                throw new IOException("分块传输描述不合法");
-            }
-            byte[] out = new byte[totalBytes];
-            int offset = 0;
-            for (int index = 0; index < responseChunks; index++) {
-                JSONObject readArgs = new JSONObject();
-                readArgs.put("transferId", transferId);
-                readArgs.put("index", index);
-                JSONObject chunk = callRaw("harness.remote.transfer.read", readArgs, timeoutMs);
-                JSONObject value = chunk == null ? null : chunk.optJSONObject("value");
-                if (value == null) value = chunk;
-                String data = value == null ? "" : value.optString("data", "");
-                byte[] bytes = Bytes.unb64u(data.replace('+', '-').replace('/', '_'));
-                System.arraycopy(bytes, 0, out, offset, bytes.length);
-                offset += bytes.length;
-            }
-            return new JSONObject(Bytes.fromUtf8(out));
+            return readChunks(transferId, descriptor, timeoutMs);
         } finally {
             if (opened) {
                 try {
@@ -276,6 +256,44 @@ public final class RemoteConnection {
                 }
             }
         }
+    }
+
+
+
+    /** Host 在 close 后才继续下发该流的下一帧，所以要先交付再释放传输槽。 */
+    public void receiveFrame(JSONObject descriptor, java.util.function.Consumer<JSONObject> deliver) throws Exception {
+        String id = descriptor.getString("transferId");
+        try {
+            deliver.accept(readChunks(id, descriptor, 30_000L));
+        } finally {
+            callRaw("harness.remote.transfer.close", new JSONObject().put("transferId", id), 5000L);
+        }
+    }
+
+    private JSONObject readChunks(String transferId, JSONObject descriptor, long timeoutMs) throws Exception {
+        int chunkBytes = 512 * 1024;
+        int totalBytes = descriptor == null ? 0 : descriptor.optInt("totalBytes", 0);
+        int responseChunks = descriptor == null ? 0 : descriptor.optInt("totalChunks", 0);
+        if (totalBytes <= 0 || totalBytes > 288 * 1024 * 1024
+                || responseChunks != (totalBytes + chunkBytes - 1) / chunkBytes) {
+            throw new IOException("分块传输描述不合法");
+        }
+        byte[] out = new byte[totalBytes];
+        int offset = 0;
+        for (int index = 0; index < responseChunks; index++) {
+            JSONObject readArgs = new JSONObject();
+            readArgs.put("transferId", transferId);
+            readArgs.put("index", index);
+            JSONObject chunk = callRaw("harness.remote.transfer.read", readArgs, timeoutMs);
+            JSONObject value = chunk == null ? null : chunk.optJSONObject("value");
+            if (value == null) value = chunk;
+            String data = value == null ? "" : value.optString("data", "");
+            byte[] bytes = Bytes.unb64u(data.replace('+', '-').replace('/', '_'));
+            if (bytes.length != Math.min(chunkBytes, totalBytes - offset)) throw new IOException("远程分块数据不完整");
+            System.arraycopy(bytes, 0, out, offset, bytes.length);
+            offset += bytes.length;
+        }
+        return new JSONObject(Bytes.fromUtf8(out));
     }
 
     /** 标准 Base64（带 padding），分块传输的 data 字段用它。 */
@@ -312,28 +330,22 @@ public final class RemoteConnection {
         if (!isReady()) throw new IOException("连接尚未就绪");
         String id = UUID.randomUUID().toString();
         PendingCall entry = new PendingCall(id);
-        synchronized (pendingLock) {
-            pending.put(id, entry);
-        }
-        JSONObject payload = new JSONObject();
-        payload.put("method", method);
-        payload.put("params", params);
-        JSONObject message = new JSONObject();
-        message.put("v", PROTOCOL_VERSION);
-        message.put("id", id);
-        message.put("type", "rpc.request");
-        message.put("timestamp", System.currentTimeMillis());
-        message.put("payload", payload);
-        sendSecure(Bytes.utf8(message.toString()));
-
-        long deadline = System.currentTimeMillis() + timeoutMs;
-        synchronized (entry) {
-            while (!entry.done && !closed && System.currentTimeMillis() < deadline) {
-                entry.wait(100);
+        JSONObject payload = new JSONObject().put("method", method).put("params", params);
+        JSONObject message = new JSONObject().put("v", PROTOCOL_VERSION).put("id", id)
+                .put("type", "rpc.request").put("timestamp", System.currentTimeMillis()).put("payload", payload);
+        synchronized (pendingLock) { pending.put(id, entry); }
+        try {
+            sendSecure(Bytes.utf8(message.toString()));
+            long deadline = System.nanoTime() + timeoutMs * 1000000L;
+            synchronized (entry) {
+                while (!entry.done && !closed) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) break;
+                    entry.wait(Math.max(1L, remaining / 1000000L));
+                }
             }
-        }
-        synchronized (pendingLock) {
-            pending.remove(id);
+        } finally {
+            synchronized (pendingLock) { pending.remove(id); }
         }
         if (entry.error != null) {
             throw new RemoteException(entry.error.optString("code", "RPC_ERROR"),
@@ -415,7 +427,7 @@ public final class RemoteConnection {
             handleRelayFrame(payload);
             return;
         }
-        if ("error".equals(type)) {
+        if ("error".equals(type) || "connect.rejected".equals(type)) {
             String code = payload.optString("code", "CONNECTION_FAILED");
             String message = payload.optString("message", "连接失败");
             boolean retryable = payload.optBoolean("retryable", false);
@@ -508,22 +520,27 @@ public final class RemoteConnection {
         frame.put("timestamp", System.currentTimeMillis());
         frame.put("payload", payload);
         try {
-            if (socket != null && socket.isOpen()) socket.sendText(frame.toString());
+            WebSocketClient active = socket;
+            if (active == null || !active.isOpen()) throw new IOException("远程连接已断开");
+            active.sendText(frame.toString());
         } catch (IOException error) {
             markClosed("控制帧发送失败：" + error.getMessage(), true);
+            throw error;
         }
     }
 
     /** 把明文经 Noise 加密后放进 relay 帧。 */
     private void sendSecure(byte[] plaintext) throws Exception {
-        if (noise == null || !noise.isComplete()) throw new IOException("安全通道未就绪");
-        byte[] ciphertext = noise.encrypt(plaintext);
-        JSONObject payload = new JSONObject();
-        payload.put("connectionId", connectionId);
-        payload.put("targetDeviceId", hostDeviceId);
-        payload.put("counter", relayCounter++);
-        payload.put("ciphertext", Bytes.b64u(ciphertext));
-        sendControl("relay", payload);
+        synchronized (sendLock) {
+            if (noise == null || !noise.isComplete()) throw new IOException("安全通道未就绪");
+            byte[] ciphertext = noise.encrypt(plaintext);
+            JSONObject payload = new JSONObject();
+            payload.put("connectionId", connectionId);
+            payload.put("targetDeviceId", hostDeviceId);
+            payload.put("counter", relayCounter++);
+            payload.put("ciphertext", Bytes.b64u(ciphertext));
+            sendControl("relay", payload);
+        }
     }
 
     private void fail(String reason) {

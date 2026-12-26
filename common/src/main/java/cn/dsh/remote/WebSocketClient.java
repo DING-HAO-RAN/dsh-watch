@@ -45,8 +45,7 @@ public final class WebSocketClient {
     private volatile boolean closed;
     private Thread reader;
     private final Object writeLock = new Object();
-    private final java.util.concurrent.atomic.AtomicLong pingCounter =
-            new java.util.concurrent.atomic.AtomicLong();
+    private static final int IDLE_MS = 15000;
 
     public WebSocketClient(String url, Listener listener) {
         this.url = url;
@@ -69,7 +68,9 @@ public final class WebSocketClient {
         if (uri.getRawQuery() != null) path = path + "?" + uri.getRawQuery();
 
         Socket raw = new Socket();
+        socket = raw;
         raw.connect(new InetSocketAddress(host, port), timeoutMs);
+        raw.setKeepAlive(true);
         raw.setSoTimeout(timeoutMs);
         raw.setTcpNoDelay(true);
         if (secure) {
@@ -113,7 +114,7 @@ public final class WebSocketClient {
         if (accept == null || !accept.trim().equals(expected)) {
             throw new IOException("WebSocket 握手响应校验失败");
         }
-        socket.setSoTimeout(0);
+        socket.setSoTimeout(IDLE_MS);
         open = true;
         reader = new Thread(new Runnable() {
             @Override
@@ -164,11 +165,22 @@ public final class WebSocketClient {
     private void readLoop() {
         int closeCode = 1006;
         String closeReason = "";
+        boolean probing = false;
         int fragmentOpcode = 0;
         ByteArrayOutputStream fragmentBuffer = null;
         try {
             while (!closed) {
-                int b0 = in.read();
+                int b0;
+                try {
+                    b0 = in.read();
+                    probing = false;
+                } catch (java.net.SocketTimeoutException idle) {
+                    // 只在帧边界探活，半帧超时必须断开，避免错位解析。
+                    if (probing) throw new IOException("远程连接无响应", idle);
+                    writeFrame(0x9, new byte[0]);
+                    probing = true;
+                    continue;
+                }
                 if (b0 < 0) break;
                 int b1 = readByte();
                 boolean fin = (b0 & 0x80) != 0;

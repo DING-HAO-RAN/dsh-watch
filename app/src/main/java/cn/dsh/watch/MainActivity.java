@@ -67,7 +67,17 @@ public class MainActivity extends Activity {
     private String currentSessionTitle = "";
     private Api.Ask currentAsk;
     private boolean currentRunning;
+    /** 当前会话的 Agent 模式、是否还能切换，以及当前权限。 */
+    private String currentAgentPreset = "";
+    private boolean currentAgentPresetSelectable;
+    private String currentPermissionPreset = "";
     private boolean loadingSession;
+    /** 正在加载的会话 id：同一个会话的定时刷新与手动刷新只允许一个请求在途。 */
+    private String sessionRequestId = "";
+    private String currentParent = "", currentChildMode = "";
+    private int sessionGeneration;
+    private boolean refreshQueued, refreshRequired;
+    private boolean liveRefreshPosted;
 
     private boolean onSessionPage;
     private boolean destroyed;
@@ -93,12 +103,17 @@ public class MainActivity extends Activity {
     private boolean returningFromSession;
 
     private final android.os.Handler refresh = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable syncLive = () -> {
+        liveRefreshPosted = false;
+        if (!destroyed && onSessionPage && !editing && this.menuOverlay == null && !currentSessionId.isEmpty())
+            loadSession(currentSessionId, true, true);
+    };
     private final Runnable sessionTicker = new Runnable() {
         @Override
         public void run() {
             if (destroyed || !onSessionPage) return;
             // 正在输入、或用户刚滑过，就跳过本次刷新，避免重建把界面顶掉。
-            if (!editing && !recentlyTouched()) loadSession(currentSessionId, true);
+            if (!editing && menuOverlay == null && !recentlyTouched()) loadSession(currentSessionId, true);
             refresh.postDelayed(this, SESSION_REFRESH_MS);
         }
     };
@@ -148,7 +163,8 @@ public class MainActivity extends Activity {
             lastInteractionAt = System.currentTimeMillis();
         }
         // 操作菜单已打开时不做手势判定，避免与面板内的点击冲突。
-        if (!menuOpen && gesture != null && currentPage != null) {
+        if (menuOverlay == null && gesture != null && currentPage != null
+                && (documents == null || !documents.zoomed)) {
             boolean consumed = gesture.onTouch(currentPage, event);
             if (consumed) {
                 // 横向手势已消费本次事件：补一个取消事件给子视图，避免它们停在按下态。
@@ -171,12 +187,27 @@ public class MainActivity extends Activity {
     private WatchUi.HorizontalGesture gesture;
     /** 当前页面的手势回调持有者。 */
     private WatchUi.Page currentPage;
-    /** 操作菜单是否打开。 */
-    private boolean menuOpen;
+    /**
+     * 当前操作菜单的遮罩。
+     *
+     * 菜单是否打开只看这个引用，不再等退出动画的结束回调去清布尔值：页面重建或
+     * 视图被提前移除时动画可能收不到结束回调，旧写法会让左右滑永久失效。
+     */
+    private View menuOverlay;
+    private long startupAt;
+
+    private void recordFirstSync(WatchUi.Page visible) {
+        if (startupAt == 0 || visible == null) return;
+        long started = startupAt;
+        startupAt = 0;
+        visible.root.postOnAnimation(() -> android.util.Log.i("DshStartup",
+                "first_sync_ms=" + (android.os.SystemClock.elapsedRealtime() - started)));
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        startupAt = android.os.SystemClock.elapsedRealtime();
         ui = new WatchUi(this);
         store = new Store(this);
         // 主题与圆屏优化必须在建任何页面之前应用：它们决定颜色常量与安全区，
@@ -188,19 +219,27 @@ public class MainActivity extends Activity {
         // 允许从外部带入地址与配对码（例如电脑端生成一条命令让手表直接配对），
         // 省去在手表小键盘上输入 IP 的麻烦。
         applyIntentExtras(getIntent());
-        if (hasPendingPairing()) {
-            // 带参数启动时优先去设置页：已配对过也要允许用新参数覆盖，
-            // 否则 adb 命令对一台配过对的手表完全无效。
-            showConnect();
+        Store.Device currentDevice = store.current();
+        if (currentDevice != null && currentDevice.isRemote() && currentDevice.valid() && loadRemoteAccount() != null) {
+            prepareCurrentDevice();
+            currentSessionId = store.lastSession();
+            if (currentSessionId.isEmpty()) showSessionList();
+            else showSession(currentSessionId);
             return;
         }
-        if (store.paired()) {
+        // 升级后若还停在旧中继设备，优先切到账号下最近使用的 remote 主机；没有则自动同步。
+        Store.Device remoteDevice = null;
+        for (Store.Device item : store.devices()) {
+            if (item.isRemote() && item.valid()) { remoteDevice = item; break; }
+        }
+        if (remoteDevice != null && loadRemoteAccount() != null) {
+            store.useDevice(remoteDevice);
             prepareCurrentDevice();
             currentSessionId = store.lastSession();
             if (currentSessionId.isEmpty()) showSessionList();
             else showSession(currentSessionId);
         } else {
-            showConnect();
+            startRemoteImport(true);
         }
     }
 
@@ -216,22 +255,58 @@ public class MainActivity extends Activity {
             api.setRemoteBridge(null);
             return;
         }
-        RemoteBridge bridge = bridgeFor(device);
-        if (bridge == null) return;
-        new Thread(() -> {
+        if (bridgeFor(device) == null) return;
+        JSONObject list = store.lastSession().isEmpty() ? snapshot("recentProjects") : null;
+        if (list != null && store.lastSession().isEmpty()) {
+            sessions.clear();
+            projects.clear();
+            sessions.addAll(Api.parseSessions(list));
+            hasMoreProjects = list.optBoolean("hasMoreProjects");
+            projects.addAll(Api.parseProjects(list));
+            cachedList = true;
+        }
+    }
+
+    private boolean cachedList, cachedPage, expandedList, hasMoreProjects;
+    private int listRequest;
+    private RemoteBridge loadingListFrom;
+    private boolean loadingExpanded;
+    private String snapshotScope() {
+        return remoteDeviceBase + "/" + (remoteAccount == null ? "" : remoteAccount.deviceId());
+    }
+
+    private JSONObject snapshot(String key) {
+        android.content.SharedPreferences prefs = getSharedPreferences("preview", MODE_PRIVATE);
+        if (!snapshotScope().equals(prefs.getString("scope", ""))) return null;
+        try { return new JSONObject(prefs.getString(key, "")); }
+        catch (Exception ignored) { return null; }
+    }
+
+    private void saveSnapshot(String key, JSONObject value) {
+        android.content.SharedPreferences prefs = getSharedPreferences("preview", MODE_PRIVATE);
+        String scope = snapshotScope();
+        android.content.SharedPreferences.Editor change = prefs.edit();
+        if (!scope.equals(prefs.getString("scope", ""))) change.clear();
+        if ("page".equals(key)) {
             try {
-                bridge.connect();
-                runOnUiThread(() -> {
-                    if (destroyed) return;
-                    showToast("已连接 " + device.label);
-                });
-            } catch (Exception error) {
-                runOnUiThread(() -> {
-                    if (destroyed) return;
-                    showToast("远程连接失败：" + friendlyRemote(error));
-                });
-            }
-        }).start();
+                JSONObject preview = new JSONObject();
+                for (String field : new String[]{"id", "title", "parentId", "subagentMode", "running", "usage"})
+                    preview.put(field, value.opt(field));
+                JSONArray rows = value.optJSONArray("messages");
+                JSONArray recent = new JSONArray();
+                if (rows != null) for (int i = Math.max(0, rows.length() - 12); i < rows.length(); i++) {
+                    JSONObject row = rows.optJSONObject(i);
+                    if (row == null || (row.optString("text").isEmpty()
+                            && (row.optJSONArray("files") == null || row.optJSONArray("files").length() == 0))) continue;
+                    recent.put(new JSONObject().put("kind", "message").put("role", row.optString("role"))
+                            .put("seq", row.optLong("seq")).put("files", row.optJSONArray("files"))
+                            .put("text", cut(row.optString("text"), 1800)));
+                }
+                value = preview.put("steps", recent);
+            } catch (Exception ignored) { return; }
+        }
+        String json = value.toString();
+        change.putString("scope", scope).putString(key, json.length() <= 384000 ? json : "").apply();
     }
 
     /**
@@ -336,8 +411,15 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (documents != null) documents.close();
         refresh.removeCallbacksAndMessages(null);
         discovery.cancel();
+        if (remoteBridge != null) {
+            remoteBridge.closeQuietly();
+            remoteBridge = null;
+            remoteDeviceBase = "";
+            api.setRemoteBridge(null);
+        }
         super.onDestroy();
     }
 
@@ -349,6 +431,8 @@ public class MainActivity extends Activity {
      * 旧页面的滚动位置并还原；确实需要回到顶部时调用 {@link #resetScroll()}。
      */
     private void render(WatchUi.Page page) {
+        // setContentView 会移除旧的菜单遮罩；引用必须一起清掉，否则左右滑会一直被禁用。
+        menuOverlay = null;
         currentPage = page;
         if (gesture == null) {
             gesture = new WatchUi.HorizontalGesture(getResources().getDisplayMetrics().density);
@@ -420,7 +504,94 @@ public class MainActivity extends Activity {
      *
      * 从会话页左滑菜单的「设置」进入，未配对时也作为首次连接页使用。
      */
+    /** 设置页：全部走 ds-harness-remote 插件；旧中继地址与配对码入口已移除。 */
     private void showConnect() {
+        onSessionPage = false;
+        onRemotePage = false;
+        onFilePage = false;
+        onSubagentPage = false;
+        onPlanPage = false;
+        editing = false;
+        WatchUi.Page page = ui.page();
+        Store.Device active = store.current();
+        boolean remoteActive = active != null && active.isRemote() && active.valid();
+        ui.heading(page, "设置", remoteActive ? "remote 已连接" : "通过 remote 插件连接电脑");
+
+        LinearLayout current = ui.card();
+        current.addView(ui.text("当前连接", 11, WatchUi.ACCENT));
+        String shown = remoteActive ? ("远程 · " + (active.label.isEmpty() ? active.deviceId : active.label)) : "尚未连接";
+        TextView address = ui.text(shown, 12, WatchUi.FG);
+        address.setPadding(0, ui.dp(5), 0, 0);
+        current.addView(address);
+        if (!remoteAccountName().isEmpty()) {
+            current.addView(ui.text("账号 " + remoteAccountName(), 10, WatchUi.MUTED));
+        }
+        ui.add(page, current, 0, 10);
+
+        ui.divider(page);
+        ui.add(page, ui.text("远程连接（仅 ds-harness-remote）", 11, WatchUi.MUTED), 0, 6);
+        if (store.hasRemoteAccount()) {
+            ui.add(page, ui.row("远程账号", remoteAccountName().isEmpty() ? "已登录" : remoteAccountName(),
+                    this::showRemoteHosts), 0, 6);
+            ui.add(page, ui.row("同步本机电脑账号", "局域网发现后在电脑上确认", () -> startRemoteImport(true)),
+                    0, 6);
+        } else {
+            ui.add(page, ui.row("从电脑导入 remote 账号", "自动查找同一局域网里的交接助手",
+                    () -> startRemoteImport(true)), 0, 6);
+            ui.add(page, ui.row("手动登录远程账号", "备选方式", this::showRemoteLogin), 0, 6);
+        }
+        ui.add(page, ui.text("会话、文件、终端与提问都经 remote 插件加密通道传输；"
+                + "旧中继服务器不再参与连接。", 10, WatchUi.MUTED), 0, 8);
+
+        List<Store.Device> remembered = store.devices();
+        boolean anyRemote = false;
+        for (Store.Device item : remembered) if (item.isRemote() && item.valid()) anyRemote = true;
+        if (anyRemote) {
+            ui.add(page, ui.text("已记住的远程主机", 11, WatchUi.MUTED), 0, 6);
+            String currentBase = store.base();
+            for (final Store.Device device : remembered) {
+                if (!device.isRemote() || !device.valid()) continue;
+                boolean isActive = device.base.equals(currentBase);
+                String title = device.label.isEmpty() ? device.deviceId : device.label;
+                String subtitle = "remote · " + device.remoteServer;
+                ui.add(page, ui.row(title, subtitle, () -> switchToDevice(device)), 0, isActive ? 8 : 6);
+            }
+        }
+
+        ui.divider(page);
+        ui.add(page, ui.text("外观", 11, WatchUi.MUTED), 0, 6);
+        final boolean light = store.theme().equals(Theme.LIGHT);
+        ui.add(page, ui.row("界面主题", light ? "浅色 · 点一下切回深色" : "深色 · 点一下切到浅色",
+                () -> {
+                    store.setTheme(light ? Theme.DARK : Theme.LIGHT);
+                    WatchUi.applyTheme(store.theme());
+                    showConnect();
+                }), 0, 6);
+        final boolean round = store.roundOptimized();
+        ui.add(page, ui.row("圆屏优化",
+                round ? "已开启 · 内容避开圆弧" : "已关闭 · 方屏可用满整屏",
+                () -> {
+                    store.setRoundOptimized(!round);
+                    WatchUi.roundOptimized = store.roundOptimized();
+                    showConnect();
+                }), 0, 8);
+
+        if (store.hasRemoteAccount()) {
+            ui.add(page, ui.button("重新查找并同步 remote 账号", true, () -> startRemoteImport(true)), 0, 8);
+            ui.add(page, ui.button("退出远程账号", false, this::logoutRemoteAccount), 0, 8);
+        } else {
+            ui.add(page, ui.button("自动查找局域网并导入", true, () -> startRemoteImport(true)), 0, 8);
+        }
+        if (remoteActive) {
+            ui.add(page, ui.button("返回会话", false, () -> {
+                if (currentSessionId.isEmpty()) showSessionList();
+                else showSession(currentSessionId);
+            }), 0, 6);
+        }
+        render(page);
+    }
+
+    private void showLegacyConnect() {
         onSessionPage = false;
         WatchUi.Page page = ui.page();
         ui.heading(page, "设置", store.paired() ? "当前已连接" : "填写电脑地址与配对码");
@@ -597,10 +768,20 @@ public class MainActivity extends Activity {
 
     /** 清空与「当前这台设备」绑定的会话状态。 */
     private void clearSessionState() {
+        sessionGeneration++;
+        refreshQueued = refreshRequired = false;
+        sessionRequestId = "";
+        cachedList = cachedPage = expandedList = hasMoreProjects = false;
+        listRequest++;
+        loadingListFrom = null;
+        sessions.clear();
+        projects.clear();
+        pending.clear();
         currentSessionId = "";
         currentSessionTitle = "";
         currentAsk = null;
         currentRunning = false;
+
         currentBeforeSeq = 0;
         currentHasMore = false;
         currentProject = "";
@@ -626,6 +807,10 @@ public class MainActivity extends Activity {
     private RemoteBridge remoteBridge;
     /** 远程主机列表页的临时状态。 */
     private boolean onRemotePage;
+    private String remoteBindingSecret = "";
+    private String remoteBindingWatchId = "";
+    private String remoteHelperHostId = "";
+    private boolean remoteImporting;
 
     /** 从存档恢复远程账号；没有存档时返回 null。 */
     private RemoteAccount loadRemoteAccount() {
@@ -641,6 +826,9 @@ public class MainActivity extends Activity {
                     saved.optLong("accessTokenExpiresAt", 0L),
                     saved.optLong("refreshTokenExpiresAt", 0L),
                     saved.optString("account", ""));
+            remoteBindingSecret = saved.optString("bindingSecret", "");
+            remoteBindingWatchId = saved.optString("watchId", "");
+            remoteHelperHostId = saved.optString("helperHostId", "");
             String privateKey = saved.optString("privateKey", "");
             String publicKey = saved.optString("publicKey", "");
             if (!privateKey.isEmpty() && !publicKey.isEmpty()) {
@@ -670,6 +858,9 @@ public class MainActivity extends Activity {
             saved.put("privateKey", account.localPrivateKey() == null
                     ? "" : cn.dsh.remote.Bytes.b64u(account.localPrivateKey()));
             saved.put("publicKey", account.localPublicKey() == null ? "" : account.localPublicKey());
+            saved.put("bindingSecret", remoteBindingSecret);
+            saved.put("watchId", remoteBindingWatchId);
+            saved.put("helperHostId", remoteHelperHostId);
         } catch (Exception ignored) {
             // 字段都是字符串与数字。
         }
@@ -683,6 +874,315 @@ public class MainActivity extends Activity {
         return name == null ? "" : name;
     }
 
+    private int remoteImportGeneration;
+
+    private void logoutRemoteAccount() {
+        remoteImportGeneration++;
+        remoteImporting = false;
+        discovery.cancel();
+        store.setRemoteAccountJson("");
+        getSharedPreferences("preview", MODE_PRIVATE).edit().clear().apply();
+        getSharedPreferences("documents", MODE_PRIVATE).edit().clear().apply();
+        cachedPage = cachedList = false;
+        store.forgetRemoteDevices();
+        remoteAccount = null;
+        remoteBindingSecret = "";
+        remoteBindingWatchId = "";
+        remoteHelperHostId = "";
+        if (remoteBridge != null) remoteBridge.closeQuietly();
+        remoteBridge = null;
+        remoteDeviceBase = "";
+        api.setRemoteBridge(null);
+        clearSessionState();
+        showConnect();
+    }
+
+    private void showRemoteImportProgress(String title, String subtitle, String message) {
+        onRemotePage = true;
+        onSessionPage = false;
+        onFilePage = false;
+        onSubagentPage = false;
+        onPlanPage = false;
+        editing = true;
+        WatchUi.Page page = ui.page();
+        ui.heading(page, title, subtitle);
+        ui.add(page, ui.text(message, 12, WatchUi.MUTED), 0, 12);
+        ui.add(page, ui.button("取消到设置", false, () -> {
+            remoteImportGeneration++;
+            remoteImporting = false;
+            discovery.cancel();
+            showConnect();
+        }), 0, 0);
+        resetScroll();
+        render(page);
+    }
+
+    private void showRemoteImportError(String message, final boolean allowBind) {
+        remoteImporting = false;
+        onRemotePage = true;
+        onSessionPage = false;
+        editing = true;
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "remote 账号同步", "没有完成");
+        ui.add(page, ui.text(message, 12, WatchUi.WARN), 0, 10);
+        ui.add(page, ui.button("重试", true, () -> startRemoteImport(allowBind)), 0, 8);
+        ui.add(page, ui.button("手动登录 remote 账号", false, this::showRemoteLogin), 0, 6);
+        ui.add(page, ui.button("返回设置", false, this::showConnect), 0, 0);
+        resetScroll();
+        render(page);
+    }
+
+    /**
+     * 自动导入本机已登录的 remote 插件账号。
+     *
+     * 首次需要在电脑上点一次「是」；确认后手表会保存专属客户端密钥和绑定密钥，
+     * 之后由交接助手自动同步，不再需要输入地址、配对码或密码。
+     */
+    private void startRemoteImport(final boolean allowBind) {
+        final int generation = ++remoteImportGeneration;
+        remoteImporting = true;
+        discovery.cancel();
+        discovery = new Discovery();
+        showRemoteImportProgress("导入 remote 账号", "正在查找局域网里的电脑",
+                "请确认手表与电脑在同一 WiFi，且电脑上的 DSH 已登录 Remote 插件…");
+        discovery.listen(new Discovery.Callback() {
+            @Override public void onFound(List<Discovery.Found> services) {
+                if (destroyed || !remoteImporting || generation != remoteImportGeneration) return;
+                Discovery.Found chosen = null;
+                Discovery.Account chosenAccount = null;
+                for (Discovery.Found helper : services) {
+                    for (Discovery.Account account : helper.accounts) {
+                        if (chosen == null) { chosen = helper; chosenAccount = account; }
+                        if (!remoteHelperHostId.isEmpty()
+                                && remoteHelperHostId.equals(account.hostDeviceId)) {
+                            chosen = helper; chosenAccount = account; break;
+                        }
+                    }
+                    if (chosen != null && chosenAccount != null
+                            && remoteHelperHostId.equals(chosenAccount.hostDeviceId)) break;
+                }
+                if (chosen == null || chosenAccount == null) {
+                    showRemoteImportError("没有在局域网里找到已登录 ds-harness-remote 的电脑。\n"
+                            + "请确认电脑上的交接助手和 DSH Remote 插件都在运行，然后重试。", allowBind);
+                    return;
+                }
+                final Discovery.Found helper = chosen;
+                final Discovery.Account account = chosenAccount;
+                boolean hasBinding = !remoteBindingSecret.isEmpty() && !remoteBindingWatchId.isEmpty();
+                if (hasBinding && store.hasRemoteAccount()
+                        && (remoteHelperHostId.isEmpty() || remoteHelperHostId.equals(account.hostDeviceId))) {
+                    resumeRemoteAccount(helper, account, false, false, generation);
+                } else if (hasBinding && !store.hasRemoteAccount()
+                        && (remoteHelperHostId.isEmpty() || remoteHelperHostId.equals(account.hostDeviceId))) {
+                    resumeRemoteAccount(helper, account, true, false, generation);
+                } else if (allowBind) {
+                    bindRemoteAccount(helper, account, generation);
+                } else {
+                    showRemoteImportError("这台手表还没有在这台电脑上确认过。", allowBind);
+                }
+            }
+        });
+    }
+
+    private void bindRemoteAccount(final Discovery.Found helper, final Discovery.Account account,
+                                   final int generation) {
+        showRemoteImportProgress("导入 remote 账号", "已找到 " + safeName(helper.name, account.hostName),
+                "正在请电脑确认这次导入…\n确认一次后，以后会自动同步。");
+        new Thread(() -> {
+            try {
+                byte[][] keys = cn.dsh.remote.X25519.generateKeyPair();
+                String publicKey = cn.dsh.remote.Bytes.b64u(keys[1]);
+                JSONObject req = new JSONObject();
+                req.put("watchId", store.deviceId());
+                req.put("name", android.os.Build.MODEL == null ? "DSH 手表" : android.os.Build.MODEL);
+                req.put("model", android.os.Build.MODEL == null ? "" : android.os.Build.MODEL);
+                req.put("clientPublicKey", publicKey);
+                req.put("clientVersion", "1.0.0");
+                JSONObject first = RemoteHandoff.requestBind(helper.host, helper.port, req);
+                String requestId = Api.text(first, "requestId");
+                if (requestId.isEmpty()) throw new java.io.IOException("交接助手没有返回请求编号");
+                long deadline = System.currentTimeMillis() + 130_000L;
+                JSONObject result;
+                while (true) {
+                    if (destroyed || !remoteImporting || generation != remoteImportGeneration) return;
+                    if (System.currentTimeMillis() > deadline) throw new java.io.IOException("电脑上尚未确认，已超时");
+                    result = RemoteHandoff.result(helper.host, helper.port, requestId);
+                    String state = Api.text(result, "state");
+                    if ("approved".equals(state)) break;
+                    if ("denied".equals(state)) {
+                        String message = Api.text(result, "error");
+                        throw new java.io.IOException(message.isEmpty() ? "电脑上拒绝了这次导入" : message);
+                    }
+                    try { Thread.sleep(900L); } catch (InterruptedException ignored) { return; }
+                }
+                saveImportedBundle(result, keys[0], publicKey, helper, account);
+                finishRemoteImport(generation);
+            } catch (Exception error) {
+                failRemoteImport(generation, true, error);
+            }
+        }, "remote-bind").start();
+    }
+
+    private void resumeRemoteAccount(final Discovery.Found helper, final Discovery.Account account,
+                                     final boolean reissue, final boolean retryBind, final int generation) {
+        if (reissue) {
+            showRemoteImportProgress("同步 remote 账号", "已找到 " + safeName(helper.name, account.hostName),
+                    "正在用这台手表的绑定密钥领取新的客户端凭据…");
+        } else {
+            showRemoteImportProgress("同步 remote 账号", "已找到 " + safeName(helper.name, account.hostName),
+                    "正在向本机 remote 插件同步主机信息…");
+        }
+        new Thread(() -> {
+            try {
+                boolean doReissue = reissue;
+                RemoteAccount local = loadRemoteAccount();
+                if (!doReissue && local != null) {
+                    try {
+                        // 账号仍有效时只同步主机信息；仅当续期失败或被吊销才重新领取一套手表专属凭据。
+                        local.ensureAccessToken();
+                        saveRemoteAccount(local);
+                    } catch (Exception expired) {
+                        doReissue = true;
+                    }
+                } else if (local == null) {
+                    doReissue = true;
+                }
+                JSONObject req = new JSONObject();
+                req.put("watchId", remoteBindingWatchId);
+                req.put("bindingSecret", remoteBindingSecret);
+                req.put("hostDeviceId", account.hostDeviceId);
+                req.put("reissue", doReissue);
+                byte[] newPrivate = null;
+                String newPublic = "";
+                if (doReissue) {
+                    byte[][] keys = cn.dsh.remote.X25519.generateKeyPair();
+                    newPrivate = keys[0];
+                    newPublic = cn.dsh.remote.Bytes.b64u(keys[1]);
+                    req.put("clientPublicKey", newPublic);
+                    req.put("clientVersion", "1.0.0");
+                }
+                JSONObject result = RemoteHandoff.resume(helper.host, helper.port, req);
+                if (doReissue) {
+                    saveImportedBundle(result, newPrivate, newPublic, helper, account);
+                } else {
+                    applyResumedHost(result, helper, account);
+                }
+                finishRemoteImport(generation);
+            } catch (Exception error) {
+                String message = error.getMessage() == null ? "" : error.getMessage();
+                if (!retryBind && message.contains("尚未在电脑上确认")) {
+                    if (generation == remoteImportGeneration && remoteImporting && !destroyed) {
+                        bindRemoteAccount(helper, account, generation);
+                    }
+                } else {
+                    failRemoteImport(generation, true, error);
+                }
+            }
+        }, "remote-resume").start();
+    }
+
+    private void applyResumedHost(JSONObject result, Discovery.Found helper, Discovery.Account account)
+            throws Exception {
+        JSONObject host = result.optJSONObject("host");
+        String hostId = host == null ? account.hostDeviceId : Api.text(host, "deviceId");
+        if (hostId.isEmpty()) hostId = account.hostDeviceId;
+        String hostName = host == null ? account.hostName : Api.text(host, "name");
+        if (hostName.isEmpty()) hostName = account.hostName;
+        String hostKey = host == null ? account.hostPublicKey : Api.text(host, "publicKey");
+        if (hostKey.isEmpty()) hostKey = account.hostPublicKey;
+        String serverUrl = Api.text(result, "serverUrl");
+        if (serverUrl.isEmpty()) serverUrl = account.serverUrl;
+        store.rememberRemoteHost(hostId, hostName, serverUrl, hostKey,
+                hostName.isEmpty() ? helper.name : hostName);
+        remoteHelperHostId = hostId;
+        RemoteAccount loaded = loadRemoteAccount();
+        if (loaded != null) saveRemoteAccount(loaded);
+    }
+
+    /** 保存交接助手返回的专用客户端凭据；私钥只写手表本地存储。 */
+    private void saveImportedBundle(JSONObject bundle, byte[] privateKey, String publicKey,
+                                    Discovery.Found helper, Discovery.Account account) throws Exception {
+        String serverUrl = Api.text(bundle, "serverUrl");
+        if (serverUrl.isEmpty()) serverUrl = account.serverUrl;
+        String deviceId = Api.text(bundle, "clientDeviceId");
+        String accessToken = Api.text(bundle, "accessToken");
+        String refreshToken = Api.text(bundle, "refreshToken");
+        if (deviceId.isEmpty() || accessToken.isEmpty() || refreshToken.isEmpty()) {
+            throw new java.io.IOException("交接助手返回的账号凭据不完整");
+        }
+        String secret = Api.text(bundle, "bindingSecret");
+        if (secret.isEmpty()) secret = remoteBindingSecret;
+        JSONObject saved = new JSONObject();
+        saved.put("serverUrl", serverUrl);
+        saved.put("deviceId", deviceId);
+        saved.put("accessToken", accessToken);
+        saved.put("refreshToken", refreshToken);
+        saved.put("accessTokenExpiresAt", bundle.optLong("accessTokenExpiresAt", 0L));
+        saved.put("refreshTokenExpiresAt", bundle.optLong("refreshTokenExpiresAt", 0L));
+        String accountName = Api.text(bundle, "account");
+        if (accountName.isEmpty()) accountName = account.account;
+        saved.put("account", accountName);
+        saved.put("privateKey", cn.dsh.remote.Bytes.b64u(privateKey));
+        saved.put("publicKey", publicKey);
+        remoteBindingWatchId = store.deviceId();
+        remoteBindingSecret = secret;
+        JSONObject host = bundle.optJSONObject("host");
+        String hostId = host == null ? "" : Api.text(host, "deviceId");
+        if (hostId.isEmpty()) hostId = account.hostDeviceId;
+        String hostName = host == null ? "" : Api.text(host, "name");
+        if (hostName.isEmpty()) hostName = account.hostName;
+        String hostKey = host == null ? "" : Api.text(host, "publicKey");
+        if (hostKey.isEmpty()) hostKey = account.hostPublicKey;
+        remoteHelperHostId = hostId;
+        saved.put("watchId", remoteBindingWatchId);
+        saved.put("bindingSecret", remoteBindingSecret);
+        saved.put("helperHostId", remoteHelperHostId);
+        if (remoteBridge != null) remoteBridge.closeQuietly();
+        remoteBridge = null;
+        remoteDeviceBase = "";
+        api.setRemoteBridge(null);
+        remoteAccount = null;
+        store.setRemoteAccountJson(saved.toString());
+        store.rememberRemoteHost(hostId, hostName, serverUrl, hostKey, hostName);
+    }
+
+    private void finishRemoteImport(final int generation) {
+        runOnUiThread(() -> {
+            if (destroyed || generation != remoteImportGeneration || !remoteImporting) return;
+            remoteImporting = false;
+            onRemotePage = false;
+            editing = false;
+            Store.Device device = store.current();
+            if (device == null || !device.isRemote()) {
+                showRemoteImportError("导入完成但没有找到可用的远程主机，请重试。", true);
+                return;
+            }
+            clearSessionState();
+            if (remoteBridge != null) {
+                remoteBridge.closeQuietly();
+                remoteBridge = null;
+                remoteDeviceBase = "";
+                api.setRemoteBridge(null);
+            }
+            prepareCurrentDevice();
+            showToast("remote 账号已同步");
+            showSessionList();
+        });
+    }
+
+    private void failRemoteImport(final int generation, final boolean allowBind, final Exception error) {
+        runOnUiThread(() -> {
+            if (destroyed || generation != remoteImportGeneration) return;
+            showRemoteImportError("导入失败：" + friendlyRemote(error), allowBind);
+        });
+    }
+
+    private static String safeName(String a, String b) {
+        if (a != null && !a.trim().isEmpty()) return a.trim();
+        if (b != null && !b.trim().isEmpty()) return b.trim();
+        return "电脑";
+    }
+
     /** 为当前远程设备准备通道。 */
     private RemoteBridge bridgeFor(Store.Device device) {
         RemoteAccount account = loadRemoteAccount();
@@ -691,6 +1191,16 @@ public class MainActivity extends Activity {
         if (remoteBridge != null) remoteBridge.closeQuietly();
         remoteBridge = new RemoteBridge(account, device.deviceId, device.hostPublicKey,
                 device.remoteServer, device.label, "1.0.0");
+        RemoteBridge source = remoteBridge;
+        source.feed.listener = (id, active) -> refresh.post(() -> {
+            if (destroyed || remoteBridge != source || !onSessionPage || !id.equals(currentSessionId)) return;
+            if (Boolean.FALSE.equals(active) && currentRunning) collapseProcess();
+            if (active != null) currentRunning = active;
+            if (!editing && !liveRefreshPosted) {
+                liveRefreshPosted = true;
+                refresh.postDelayed(syncLive, 300);
+            }
+        });
         remoteDeviceBase = device.base;
         api.setRemoteBridge(remoteBridge);
         return remoteBridge;
@@ -702,6 +1212,10 @@ public class MainActivity extends Activity {
     private void showRemoteLogin() {
         onRemotePage = true;
         onSessionPage = false;
+        onFilePage = false;
+        onSubagentPage = false;
+        onPlanPage = false;
+        editing = false;
         WatchUi.Page page = ui.page();
         ui.heading(page, "远程账号", "登录后可连不在局域网的主机");
 
@@ -759,6 +1273,10 @@ public class MainActivity extends Activity {
                             server.isEmpty() ? RemoteAccount.DEFAULT_SERVER : server);
                     account.setTokenListener(this::saveRemoteAccount);
                     account.loginWithPassword(email, password);
+                    remoteBindingSecret = "";
+                    remoteBindingWatchId = "";
+                    remoteHelperHostId = "";
+                    remoteAccount = null;
                     saveRemoteAccount(account);
                     runOnUiThread(() -> {
                         if (destroyed) return;
@@ -785,6 +1303,10 @@ public class MainActivity extends Activity {
     private void showRemoteHosts() {
         onRemotePage = true;
         onSessionPage = false;
+        onFilePage = false;
+        onSubagentPage = false;
+        onPlanPage = false;
+        editing = false;
         WatchUi.Page page = ui.page();
         ui.heading(page, "远程主机", "选择要连接的那台电脑");
 
@@ -801,14 +1323,7 @@ public class MainActivity extends Activity {
         ui.add(page, listCard, 0, 8);
 
         ui.add(page, ui.button("刷新", false, this::showRemoteHosts), 0, 8);
-        ui.add(page, ui.button("退出远程账号", false, () -> {
-            store.setRemoteAccountJson("");
-            remoteAccount = null;
-            if (remoteBridge != null) remoteBridge.closeQuietly();
-            remoteBridge = null;
-            api.setRemoteBridge(null);
-            showConnect();
-        }), 0, 8);
+        ui.add(page, ui.button("退出远程账号", false, this::logoutRemoteAccount), 0, 8);
         ui.add(page, ui.button("返回设置", false, this::showConnect), 0, 0);
         render(page);
 
@@ -894,9 +1409,12 @@ public class MainActivity extends Activity {
         String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
         if (error instanceof java.net.UnknownHostException) return "找不到服务器地址";
         if (error instanceof java.net.SocketTimeoutException) return "连接超时，请检查网络";
-        if (message.contains("AUTH_INVALID")) return "登录已过期，请重新登录";
+        if (message.contains("AUTH_INVALID") || message.contains("DEVICE_REVOKED")) {
+            return "远程账号已失效，请在设置里重新同步或登录";
+        }
         if (message.contains("HOST_OFFLINE")) return "这台电脑不在线";
         if (message.contains("MEMBERSHIP_REQUIRED")) return "这个账号无权连接该主机";
+        if (message.contains("RATE_LIMITED")) return "电脑端请求太频繁，请稍后重试";
         return message;
     }
 
@@ -918,12 +1436,6 @@ public class MainActivity extends Activity {
             }
             // 优先选已经配对过设备的那台（大概率就是用户常用的电脑）。
             Discovery.Found target = found.get(0);
-            for (Discovery.Found item : found) {
-                if (item.paired) {
-                    target = item;
-                    break;
-                }
-            }
             requestPairingFrom(target);
         });
     }
@@ -1055,12 +1567,6 @@ public class MainActivity extends Activity {
                         return;
                     }
                     Discovery.Found target = found.get(0);
-                    for (Discovery.Found item : found) {
-                        if (item.paired) {
-                            target = item;
-                            break;
-                        }
-                    }
                     requestPairingFrom(target);
                 });
             }), 0, 8);
@@ -1115,6 +1621,7 @@ public class MainActivity extends Activity {
      * 形成每轮都重建整屏的循环，屏幕因此持续上下抽动。
      */
     private void showSessionList() {
+        if (remoteBridge != null) remoteBridge.feed.select("");
         onSessionPage = false;
         // 列表页是「远程页 / 连接页」之外的正常主界面，进来就把这些标记清掉，
         // 否则 onListPage() 恒为 false，所有列表回调都会被丢弃。
@@ -1125,6 +1632,7 @@ public class MainActivity extends Activity {
             returningFromSession = false;
         }
         refresh.removeCallbacks(listTicker);
+        loadingSession = sessions.isEmpty() && projects.isEmpty();
         renderSessionListPage();
 
         // 进列表页说明已经连上中继了：顺手同步一次公网地址。
@@ -1223,7 +1731,7 @@ public class MainActivity extends Activity {
     private void renderProjectList(WatchUi.Page page) {
         String mode = store.listMode();
         String title = "workspace".equals(mode) ? "工作区" : ("time".equals(mode) ? "按时间" : "进行状态");
-        ui.heading(page, title, loadingSession ? "正在刷新…" : "点一组看它的会话");
+        ui.heading(page, title, cachedList ? "上次列表 · 等待同步" : loadingSession ? "正在刷新…" : "点一组看它的会话");
 
         if (pending.size() > 0) {
             ui.add(page, pendingNotice(), 0, 10);
@@ -1251,7 +1759,13 @@ public class MainActivity extends Activity {
             ui.add(page, row, 0, 7);
         }
 
+        if (!expandedList && hasMoreProjects) ui.add(page, ui.button("查看全部工作区", false, () -> {
+            expandedList = true;
+            resetScroll();
+            loadSessions(false, true);
+        }), 4, 7);
         ui.add(page, ui.button("全部会话", false, () -> {
+            expandedList = true;
             currentProject = ALL_SESSIONS;
             resetScroll();
             showSessionList();
@@ -1462,10 +1976,18 @@ public class MainActivity extends Activity {
 
     private void loadSessions(boolean silent, boolean force) {
         if (!store.paired()) return;
+        RemoteBridge source = remoteBridge;
         // 只有首次加载才显示「正在刷新…」；定时刷新时不要改副标题，
         // 否则文案在「正在刷新…」与正常描述之间来回跳，屏幕看起来就在抽动。
         if (!silent) loadingSession = true;
-        api.get(baseUrl(), "/api/sessions", store.token(), result -> {
+        if (source != null && source == loadingListFrom && expandedList == loadingExpanded) return;
+        loadingListFrom = source;
+        loadingExpanded = expandedList;
+        int request = ++listRequest;
+        api.get(baseUrl(), expandedList ? "/api/sessions?all=1" : "/api/sessions", store.token(), result -> {
+            if (request != listRequest) return;
+            loadingListFrom = null;
+            if (source != remoteBridge) return;
             loadingSession = false;
             // 必须判断「是否还在列表页」而不是「是否在会话页」：文件页、子任务页、
             // 计划页都会把 onSessionPage 置 false，只看它的话列表刷新会把这几页覆盖掉。
@@ -1495,10 +2017,13 @@ public class MainActivity extends Activity {
             List<Api.Session> loadedSessions = Api.parseSessions(result.value);
             List<Api.Project> loadedProjects = Api.parseProjects(result.value);
             List<Api.Ask> loadedPending = Api.parsePending(result.value);
-            int signature = listSignature(loadedSessions, loadedProjects, loadedPending);
+            hasMoreProjects = result.value.optBoolean("hasMoreProjects");
+            int signature = listSignature(loadedSessions, loadedProjects, loadedPending) + (hasMoreProjects ? 1 : 0);
             // 内容没变就不重建：列表页每 10 秒刷新一次，重建会让正在滑的内容跳动。
-            if (silent && !force && signature == lastListSignature) return;
+            if (silent && !force && !cachedList && signature == lastListSignature) return;
             lastListSignature = signature;
+            cachedList = false;
+            if (!expandedList) saveSnapshot("recentProjects", result.value);
             sessions.clear();
             sessions.addAll(loadedSessions);
             projects.clear();
@@ -1508,6 +2033,7 @@ public class MainActivity extends Activity {
             // 只重绘列表页，不再走 showSessionList：那条路径会重新发请求，
             // 与本次回调构成循环，表现为屏幕持续抽动。
             renderSessionListPage();
+            recordFirstSync(currentPage);
         });
     }
 
@@ -1551,7 +2077,7 @@ public class MainActivity extends Activity {
             ui.add(page, ui.text("这台电脑的另一个入口：" + alternate, 10, WatchUi.MUTED), 0, 8);
         }
 
-        ui.add(page, ui.button("重新配对", false, () -> {
+        ui.add(page, ui.button("打开设置", false, () -> {
             store.clearToken();
             clearActiveBridge();
             showConnect();
@@ -1561,30 +2087,478 @@ public class MainActivity extends Activity {
         render(page);
     }
 
+    private final List<Api.Preset> sessionModes = new ArrayList<>();
+    private final List<Api.Preset> sessionPermissions = new ArrayList<>();
+    private final List<Api.Workspace> sessionWorkspaces = new ArrayList<>();
+    private String createMode = "";
+    private String createPermission = "";
+    private String createWorkspaceId = "";
+    private String createWorkspaceName = "";
+    private String createWorkspacePath = "";
+
+    /** 新建会话先让用户选好模式和权限，再一次性创建并应用权限。 */
     private void createSession() {
-        onSessionPage = false;
+        resetScroll();
+        onSessionPage = true;
+        editing = true;
+        onRemotePage = false;
+        onFilePage = false;
+        onSubagentPage = false;
+        onPlanPage = false;
+        sessionModes.clear();
+        sessionPermissions.clear();
+        sessionWorkspaces.clear();
+        createMode = "";
+        createPermission = "";
+        createWorkspaceId = "";
+        createWorkspaceName = "";
+        createWorkspacePath = "";
+        renderCreateLoading();
+        loadCreateOptions();
+    }
+
+    private void renderCreateLoading() {
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "新建会话", "正在读取模式和权限…");
+        ui.add(page, ui.text("从电脑获取可选模式和权限", 12, WatchUi.MUTED), 0, 0);
+        page.setOnSwipeRight(this::leaveCreateSetup);
+        page.setOnSwipeLeft(() -> showActionMenu(menuForProjects()));
+        render(page);
+    }
+
+    private void loadCreateOptions() {
+        final WatchUi.Page loadingPage = currentPage;
+        final JSONObject[] catalogs = new JSONObject[2];
+        final List<Api.Workspace> workspaces = new ArrayList<>();
+        api.get(baseUrl(), "/api/workspaces", store.token(), result -> {
+            if (!destroyed && currentPage == loadingPage && result.ok)
+                workspaces.addAll(Api.parseWorkspaces(result.value));
+        });
+        String[] paths = {"/api/modes", "/api/permissions"};
+        for (int i = 0; i < paths.length; i++) {
+            final int slot = i;
+            api.get(baseUrl(), paths[i], store.token(), result -> {
+                if (destroyed || currentPage != loadingPage) return;
+                if (!result.ok) {
+                    renderCreateLoadError((slot == 0 ? "读取模式失败：" : "读取权限失败：") + result.error);
+                    return;
+                }
+                catalogs[slot] = result.value;
+                if (catalogs[0] == null || catalogs[1] == null) return;
+                sessionModes.addAll(Api.parsePresets(catalogs[0], "presets"));
+                sessionPermissions.addAll(Api.parsePresets(catalogs[1], "options"));
+                sessionWorkspaces.addAll(workspaces);
+                chooseCreateDefaults(catalogs[1]);
+                renderCreateSetup();
+            });
+        }
+    }
+
+    private void chooseCreateDefaults(JSONObject permissionValue) {
+        createMode = "";
+        for (Api.Preset preset : sessionModes) {
+            if (preset.broken) continue;
+            if (createMode.isEmpty() || preset.isDefault) createMode = preset.id;
+            if (preset.isDefault) break;
+        }
+        createPermission = "";
+        String defaultPermission = Api.text(permissionValue, "defaultPreset");
+        for (Api.Preset option : sessionPermissions) {
+            if (option.id.equals(defaultPermission)) {
+                createPermission = option.id;
+                break;
+            }
+        }
+        if (createPermission.isEmpty() && !sessionPermissions.isEmpty()) {
+            createPermission = sessionPermissions.get(0).id;
+        }
+
+        String wantedPath = "";
+        if (!currentProject.isEmpty() && !ALL_SESSIONS.equals(currentProject)) {
+            for (Api.Project project : projects) {
+                if (project.project.equals(currentProject)) {
+                    wantedPath = project.path;
+                    break;
+                }
+            }
+        }
+        if (wantedPath.isEmpty()) {
+            for (Api.Session session : sessions) {
+                if (session.id.equals(currentSessionId)) {
+                    wantedPath = session.projectPath;
+                    break;
+                }
+            }
+        }
+        if (wantedPath.isEmpty() && !sessions.isEmpty()) wantedPath = sessions.get(0).projectPath;
+
+        Api.Workspace chosen = null;
+        for (Api.Workspace workspace : sessionWorkspaces) {
+            if (!wantedPath.isEmpty() && wantedPath.equals(workspace.path)) {
+                chosen = workspace;
+                break;
+            }
+        }
+        if (chosen == null && !currentProject.isEmpty()) {
+            for (Api.Workspace workspace : sessionWorkspaces) {
+                if (currentProject.equals(workspace.name)) {
+                    chosen = workspace;
+                    break;
+                }
+            }
+        }
+        if (chosen == null) {
+            for (Api.Workspace workspace : sessionWorkspaces) {
+                if (workspace.sessions > 0) {
+                    chosen = workspace;
+                    break;
+                }
+            }
+        }
+        if (chosen == null && !sessionWorkspaces.isEmpty()) chosen = sessionWorkspaces.get(0);
+        if (chosen != null) {
+            createWorkspaceId = chosen.id;
+            createWorkspaceName = chosen.name;
+            createWorkspacePath = chosen.path;
+        } else {
+            createWorkspacePath = wantedPath;
+            if (!currentProject.isEmpty() && !ALL_SESSIONS.equals(currentProject)) {
+                createWorkspaceName = currentProject;
+            }
+        }
+    }
+
+    private void renderCreateLoadError(String error) {
         WatchUi.Page page = ui.page();
         ui.heading(page, "新建会话", "");
-        ui.add(page, ui.text("正在创建…", 13, WatchUi.MUTED), 0, 0);
+        ui.add(page, ui.text(error, 12, WatchUi.DANGER), 0, 10);
+        ui.add(page, ui.button("重试", true, this::createSession), 0, 7);
+        ui.add(page, ui.button("返回", false, this::leaveCreateSetup), 0, 0);
+        page.setOnSwipeRight(this::leaveCreateSetup);
+        page.setOnSwipeLeft(() -> showActionMenu(menuForProjects()));
         render(page);
-        api.post(baseUrl(), "/api/create", store.token(), new JSONObject(), result -> {
-            if (destroyed) return;
+    }
+
+    private void renderCreateSetup() {
+        resetScroll();
+        if (sessionModes.isEmpty() || sessionPermissions.isEmpty()) {
+            renderCreateLoadError("电脑端没有提供可用的模式或权限");
+            return;
+        }
+        if (createMode.isEmpty()) {
+            for (Api.Preset preset : sessionModes) {
+                if (!preset.broken) { createMode = preset.id; break; }
+            }
+        }
+        if (createMode.isEmpty()) {
+            renderCreateLoadError("电脑端没有可用模式");
+            return;
+        }
+        if (createPermission.isEmpty()) createPermission = sessionPermissions.get(0).id;
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "新建会话", createWorkspaceName.isEmpty()
+                ? "工作区：电脑端默认" : "工作区：" + clipLine(createWorkspaceName, 12));
+        ui.add(page, ui.row("模式", modeDisplayName(createMode) + " · 点一下切换", this::showCreateModePicker), 0, 7);
+        ui.add(page, ui.row("权限", permissionDisplayName(createPermission) + " · 点一下修改", this::showCreatePermissionPicker), 0, 7);
+        ui.add(page, ui.button("开始创建", true, this::submitCreateSession), 6, 7);
+        ui.add(page, ui.button("返回", false, this::leaveCreateSetup), 0, 0);
+        page.setOnSwipeRight(this::leaveCreateSetup);
+        page.setOnSwipeLeft(() -> showActionMenu(menuForProjects()));
+        render(page);
+    }
+
+    private void showCreateModePicker() {
+        resetScroll();
+        if (sessionModes.isEmpty()) return;
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "选择模式", "新会话使用");
+        for (final Api.Preset preset : sessionModes) {
+            if (preset.broken) continue;
+            String subtitle = preset.description;
+            if (preset.id.equals(createMode)) subtitle = "当前 · " + subtitle;
+            else if (preset.isDefault) subtitle = "默认 · " + subtitle;
+            ui.add(page, ui.row(preset.name, subtitle, () -> {
+                createMode = preset.id;
+                renderCreateSetup();
+            }), 0, 7);
+        }
+        ui.add(page, ui.button("返回", false, this::renderCreateSetup), 4, 0);
+        page.setOnSwipeRight(this::renderCreateSetup);
+        page.setOnSwipeLeft(() -> showActionMenu(menuForProjects()));
+        render(page);
+    }
+
+    private void showCreatePermissionPicker() {
+        resetScroll();
+        if (sessionPermissions.isEmpty()) return;
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "选择权限", "新会话使用");
+        for (final Api.Preset option : sessionPermissions) {
+            String subtitle = option.description;
+            if (option.id.equals(createPermission)) subtitle = "当前 · " + subtitle;
+            ui.add(page, ui.row(option.name, subtitle, () -> {
+                createPermission = option.id;
+                renderCreateSetup();
+            }), 0, 7);
+        }
+        ui.add(page, ui.button("返回", false, this::renderCreateSetup), 4, 0);
+        page.setOnSwipeRight(this::renderCreateSetup);
+        page.setOnSwipeLeft(() -> showActionMenu(menuForProjects()));
+        render(page);
+    }
+
+    private void submitCreateSession() {
+        if (createMode.isEmpty()) {
+            renderCreateLoadError("电脑端没有可用模式");
+            return;
+        }
+        JSONObject body = new JSONObject();
+        try {
+            if (!createMode.isEmpty()) body.put("agentPreset", createMode);
+            if (!createPermission.isEmpty()) body.put("permissionPreset", createPermission);
+            if (!createWorkspaceId.isEmpty()) body.put("workspaceId", createWorkspaceId);
+            if (!createWorkspacePath.isEmpty()) body.put("projectPath", createWorkspacePath);
+        } catch (Exception ignored) {
+            // 字符串不会失败。
+        }
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "新建会话", "正在创建…");
+        ui.add(page, ui.text(modeDisplayName(createMode) + " · " + permissionDisplayName(createPermission),
+                12, WatchUi.MUTED), 0, 0);
+        page.setOnSwipeRight(this::leaveCreateSetup);
+        page.setOnSwipeLeft(() -> showActionMenu(menuForProjects()));
+        render(page);
+        final WatchUi.Page submittingPage = page;
+        api.post(baseUrl(), "/api/create", store.token(), body, result -> {
+            if (destroyed || currentPage != submittingPage) return;
             if (!result.ok) {
-                WatchUi.Page failed = ui.page();
-                ui.heading(failed, "新建失败", "");
-                ui.add(failed, ui.text(result.error, 13, WatchUi.DANGER), 0, 12);
-                ui.add(failed, ui.button("返回", true, this::showSessionList), 0, 0);
-                render(failed);
+                renderCreateError(result.error);
                 return;
             }
-            String sessionId = result.value.optString("sessionId", "");
+            String sessionId = Api.text(result.value, "sessionId");
             if (sessionId.isEmpty()) {
-                showSessionList();
+                renderCreateError("电脑端没有返回会话 id");
                 return;
             }
-            sessions.add(0, newSession(sessionId));
+            String warning = Api.text(result.value, "warning");
+            if (!warning.isEmpty()) showToast(warning);
+            Api.Session session = newSession(sessionId);
+            session.project = createWorkspaceName;
+            session.projectPath = createWorkspacePath;
+            sessions.add(0, session);
             showSession(sessionId);
         });
+    }
+
+    private void renderCreateError(String error) {
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "新建失败", "");
+        ui.add(page, ui.text(error, 13, WatchUi.DANGER), 0, 12);
+        ui.add(page, ui.button("重试", true, this::submitCreateSession), 0, 7);
+        ui.add(page, ui.button("返回", false, this::renderCreateSetup), 0, 0);
+        page.setOnSwipeRight(this::renderCreateSetup);
+        page.setOnSwipeLeft(() -> showActionMenu(menuForProjects()));
+        render(page);
+    }
+
+    private void leaveCreateSetup() {
+        editing = false;
+        onSessionPage = false;
+        refresh.removeCallbacks(sessionTicker);
+        showSessionList();
+    }
+
+    private String modeDisplayName(String id) {
+        for (Api.Preset preset : sessionModes) {
+            if (preset.id.equals(id)) return preset.name;
+        }
+        return RemoteBridge.modeName(id);
+    }
+
+    private String permissionDisplayName(String id) {
+        for (Api.Preset option : sessionPermissions) {
+            if (option.id.equals(id)) return option.name;
+        }
+        String name = RemoteBridge.permissionName(id);
+        return name.isEmpty() ? id : name;
+    }
+
+    /** 从会话菜单进入的模式/权限页统一用同样的手势回会话或开菜单。 */
+    private void bindSessionOptionSwipe(WatchUi.Page page) {
+        page.setOnSwipeRight(this::returnToSessionFromOptions);
+        page.setOnSwipeLeft(() -> showActionMenu(menuForSession()));
+    }
+
+    private void returnToSessionFromOptions() {
+        if (currentSessionId.isEmpty()) {
+            editing = false;
+            onSessionPage = false;
+            showSessionList();
+            return;
+        }
+        editing = false;
+        onSessionPage = true;
+        renderSession("");
+        loadSession(currentSessionId, false);
+    }
+
+    private void showSessionModePicker() {
+        if (currentSessionId.isEmpty()) {
+            showToast("还没有打开会话");
+            return;
+        }
+        onSessionPage = true;
+        editing = true;
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "会话模式", "正在读取…");
+        ui.add(page, ui.text("从电脑获取可选模式", 12, WatchUi.MUTED), 0, 0);
+        bindSessionOptionSwipe(page);
+        render(page);
+        final WatchUi.Page loadingPage = page;
+        api.get(baseUrl(), "/api/modes", store.token(), result -> {
+            if (destroyed || currentPage != loadingPage) return;
+            if (!result.ok) {
+                renderSessionOptionError("读取模式失败：" + result.error);
+                return;
+            }
+            sessionModes.clear();
+            sessionModes.addAll(Api.parsePresets(result.value, "presets"));
+            renderSessionModePicker();
+        });
+    }
+
+    private void renderSessionModePicker() {
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "会话模式", "当前：" + modeDisplayName(currentAgentPreset));
+        ui.add(page, ui.text(currentAgentPresetSelectable ? "开始对话前可以切换" : "已经开始对话，模式已固定",
+                10, WatchUi.MUTED), 0, 8);
+        for (final Api.Preset preset : sessionModes) {
+            if (preset.broken) continue;
+            String subtitle = preset.description;
+            if (preset.id.equals(currentAgentPreset)) subtitle = "当前 · " + subtitle;
+            else if (!currentAgentPresetSelectable) subtitle = "已固定 · " + subtitle;
+            ui.add(page, ui.row(preset.name, subtitle, () -> applySessionMode(preset.id)), 0, 7);
+        }
+        ui.add(page, ui.button("返回会话", false, this::returnToSessionFromOptions), 4, 0);
+        bindSessionOptionSwipe(page);
+        render(page);
+    }
+
+    private void applySessionMode(String preset) {
+        if (!currentAgentPresetSelectable) {
+            showToast("已经开始对话，模式已固定");
+            return;
+        }
+        if (preset.equals(currentAgentPreset)) {
+            returnToSessionFromOptions();
+            return;
+        }
+        JSONObject body = new JSONObject();
+        try {
+            body.put("id", currentSessionId);
+            body.put("preset", preset);
+        } catch (Exception ignored) {
+            // 字符串不会失败。
+        }
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "会话模式", "正在切换…");
+        ui.add(page, ui.text(modeDisplayName(preset), 12, WatchUi.MUTED), 0, 0);
+        bindSessionOptionSwipe(page);
+        render(page);
+        final WatchUi.Page switchingPage = page;
+        api.post(baseUrl(), "/api/session/mode", store.token(), body, result -> {
+            if (destroyed || currentPage != switchingPage) return;
+            if (!result.ok) {
+                editing = false;
+                renderSession("切换模式失败：" + result.error);
+                return;
+            }
+            String committed = Api.text(result.value, "preset");
+            if (!committed.isEmpty()) currentAgentPreset = committed;
+            editing = false;
+            renderSession("已切换到 " + modeDisplayName(currentAgentPreset));
+            loadSession(currentSessionId, false);
+        });
+    }
+
+    private void showSessionPermissionPicker() {
+        if (currentSessionId.isEmpty()) {
+            showToast("还没有打开会话");
+            return;
+        }
+        onSessionPage = true;
+        editing = true;
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "会话权限", "正在读取…");
+        ui.add(page, ui.text("从电脑获取可选权限", 12, WatchUi.MUTED), 0, 0);
+        bindSessionOptionSwipe(page);
+        render(page);
+        final WatchUi.Page loadingPage = page;
+        api.get(baseUrl(), "/api/permissions", store.token(), result -> {
+            if (destroyed || currentPage != loadingPage) return;
+            if (!result.ok) {
+                renderSessionOptionError("读取权限失败：" + result.error);
+                return;
+            }
+            sessionPermissions.clear();
+            sessionPermissions.addAll(Api.parsePresets(result.value, "options"));
+            renderSessionPermissionPicker();
+        });
+    }
+
+    private void renderSessionPermissionPicker() {
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "会话权限", "当前：" + permissionDisplayName(currentPermissionPreset));
+        for (final Api.Preset option : sessionPermissions) {
+            String subtitle = option.description;
+            if (option.id.equals(currentPermissionPreset)) subtitle = "当前 · " + subtitle;
+            ui.add(page, ui.row(option.name, subtitle, () -> applySessionPermission(option.id)), 0, 7);
+        }
+        ui.add(page, ui.button("返回会话", false, this::returnToSessionFromOptions), 4, 0);
+        bindSessionOptionSwipe(page);
+        render(page);
+    }
+
+    private void applySessionPermission(String preset) {
+        if (preset.equals(currentPermissionPreset)) {
+            returnToSessionFromOptions();
+            return;
+        }
+        JSONObject body = new JSONObject();
+        try {
+            body.put("id", currentSessionId);
+            body.put("preset", preset);
+        } catch (Exception ignored) {
+            // 字符串不会失败。
+        }
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "会话权限", "正在修改…");
+        ui.add(page, ui.text(permissionDisplayName(preset), 12, WatchUi.MUTED), 0, 0);
+        bindSessionOptionSwipe(page);
+        render(page);
+        final WatchUi.Page switchingPage = page;
+        api.post(baseUrl(), "/api/session/permission", store.token(), body, result -> {
+            if (destroyed || currentPage != switchingPage) return;
+            if (!result.ok) {
+                editing = false;
+                renderSession("修改权限失败：" + result.error);
+                return;
+            }
+            String applied = Api.text(result.value, "preset");
+            currentPermissionPreset = applied.isEmpty() ? preset : applied;
+            editing = false;
+            renderSession("权限已改为 " + permissionDisplayName(currentPermissionPreset));
+            loadSession(currentSessionId, false);
+        });
+    }
+
+    private void renderSessionOptionError(String error) {
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "会话设置", "");
+        ui.add(page, ui.text(error, 12, WatchUi.DANGER), 0, 10);
+        ui.add(page, ui.button("返回会话", true, this::returnToSessionFromOptions), 0, 0);
+        bindSessionOptionSwipe(page);
+        render(page);
     }
 
     private Api.Session newSession(String sessionId) {
@@ -1598,8 +2572,28 @@ public class MainActivity extends Activity {
     // -------------------------------------------------------------- 会话页
 
     private void showSession(String sessionId) {
+        currentParent = currentChildMode = "";
+        if (!sessionId.equals(currentSessionId)) {
+            openRows.clear();
+            openGroups.clear();
+            sessionGeneration++;
+            sessionRequestId = "";
+            refreshQueued = refreshRequired = false;
+        }
+        lastContentSignature = 0;
+        currentRunning = false;
+        for (Api.Session item : sessions) {
+            if (sessionId.equals(item.id)) { currentRunning = item.running; break; }
+        }
+        currentHasMore = false;
+        currentQueue.clear();
         currentSessionId = sessionId;
         currentSessionTitle = titleOf(sessionId);
+        usage = null;
+        sessionFiles.clear();
+        currentAgentPreset = "";
+        currentAgentPresetSelectable = false;
+        currentPermissionPreset = "";
         store.setLastSession(sessionId, currentSessionTitle);
         onSessionPage = true;
         onRemotePage = false;
@@ -1611,8 +2605,23 @@ public class MainActivity extends Activity {
         currentAsk = null;
         // 进入会话时自动滚到最新内容，省去手动翻到底部。
         autoScrollToBottom = true;
-        renderSession("正在载入…");
+        JSONObject previous = snapshot("page");
+        cachedPage = previous != null && sessionId.equals(previous.optString("id"));
+        if (cachedPage) {
+            currentSessionTitle = previous.optString("title", currentSessionTitle);
+            currentParent = previous.optString("parentId");
+            currentChildMode = previous.optString("subagentMode");
+            currentRunning = previous.optBoolean("running");
+            if (!previous.has("messages")) {
+                try { previous.put("messages", previous.optJSONArray("steps")); } catch (Exception ignored) { }
+            }
+            messages.addAll(Api.parseMessages(previous));
+            steps.addAll(Api.parseSteps(previous));
+            usage = Api.parseUsage(previous);
+            if (remoteBridge != null) remoteBridge.restoreSession(previous);
+        }
         loadSession(sessionId, false);
+        renderSession(cachedPage ? "上次内容 · 等待同步" : "正在载入…");
         refresh.removeCallbacks(sessionTicker);
         refresh.postDelayed(sessionTicker, SESSION_REFRESH_MS);
     }
@@ -1625,22 +2634,71 @@ public class MainActivity extends Activity {
     }
 
     private void loadSession(String sessionId, boolean silent) {
+        loadSession(sessionId, silent, false);
+    }
+
+    private void loadSession(String sessionId, boolean silent, boolean live) {
         if (!store.paired() || sessionId.isEmpty()) return;
-        api.get(baseUrl(), "/api/session?id=" + Api.urlEncode(sessionId), store.token(), result -> {
+        if (remoteBridge != null) remoteBridge.feed.select(sessionId);
+        if (sessionId.equals(sessionRequestId)) {
+            refreshQueued = true;
+            refreshRequired |= !silent;
+            return;
+        }
+        int generation = ++sessionGeneration;
+        sessionRequestId = sessionId;
+        RemoteBridge source = remoteBridge;
+        api.get(baseUrl(), "/api/session?id=" + Api.urlEncode(sessionId) + (live ? "&live=1" : ""), store.token(), result -> {
+            if (source != remoteBridge) return;
+            if (generation != sessionGeneration) return;
+            sessionRequestId = "";
+            if (refreshQueued) {
+                boolean required = refreshRequired;
+                refreshQueued = refreshRequired = false;
+                if (required && !destroyed && onSessionPage && !editing && sessionId.equals(currentSessionId)) {
+                    loadSession(sessionId, false);
+                    return;
+                }
+                refresh.post(() -> {
+                    if (!destroyed && onSessionPage && !editing && sessionId.equals(currentSessionId)
+                            && sessionRequestId.isEmpty()) loadSession(sessionId, true, true);
+                });
+            }
             if (destroyed || !onSessionPage || !sessionId.equals(currentSessionId)) return;
             // 请求在途时用户可能已经进入输入页；此时绝不能重建整屏。
             if (editing) return;
             if (!result.ok) {
+                if (cachedPage) {
+                    if (!silent) showToast("同步失败，正在自动重试");
+                    return;
+                }
+                if (result.error != null && result.error.contains("RATE_LIMITED")) {
+                    if (silent) return;
+                    renderSessionError("电脑端请求太频繁，请稍后重试");
+                    return;
+                }
                 if (!silent) renderSessionError(result.error);
                 return;
             }
             List<Api.Message> loaded = Api.parseMessages(result.value);
             List<Api.Step> loadedSteps = Api.parseSteps(result.value);
             Api.Usage loadedUsage = Api.parseUsage(result.value);
+            boolean wasRunning = currentRunning;
             currentRunning = result.value.optBoolean("running", false);
-            currentAsk = Api.parseQuestion(result.value.optJSONObject("question"), sessionId, currentSessionTitle);
-            currentQueue.clear();
-            currentQueue.addAll(Api.parseQueue(result.value));
+            if (source != null) currentRunning = source.feed.running(sessionId, currentRunning);
+            currentParent = result.value.optString("parentId");
+            currentChildMode = result.value.optString("subagentMode");
+            boolean pendingState = result.value.optBoolean("statePending");
+            if (renderedRunning && !currentRunning) collapseProcess();
+            if (pendingState) loadedUsage = usage;
+            else {
+                currentAgentPreset = Api.text(result.value, "agentPreset");
+                currentAgentPresetSelectable = result.value.optBoolean("agentPresetSelectable", false);
+                currentPermissionPreset = Api.text(result.value, "permissionPreset");
+                currentAsk = Api.parseQuestion(result.value.optJSONObject("question"), sessionId, currentSessionTitle);
+                currentQueue.clear();
+                currentQueue.addAll(Api.parseQueue(result.value));
+            }
             currentBeforeSeq = result.value.optLong("beforeSeq", 0L);
             currentHasMore = result.value.optBoolean("hasMore", false);
             String title = result.value.optString("title", "");
@@ -1661,20 +2719,29 @@ public class MainActivity extends Activity {
             // 这里曾经写成「静默刷新时只要状态不是运行中就重建」，结果空闲会话每 4 秒
             // 整屏重建一次，屏幕上就是持续闪烁。现在改成只替换列表区。
             int signature = contentSignature(loaded, loadedSteps, loadedUsage);
-            if (silent && signature == lastContentSignature) return;
+            if (silent && !cachedPage && contentArea != null && signature == lastContentSignature
+                    && (usage == null) == (loadedUsage == null)
+                    && renderedRunning == currentRunning && renderedQuestion == (currentAsk != null)) return;
+            boolean replacePreview = cachedPage || contentArea == null;
+            boolean refreshActions = wasRunning != currentRunning || currentRunning != renderedRunning
+                    || (currentAsk != null) != renderedQuestion;
+            cachedPage = false;
+            if (!pendingState) saveSnapshot("page", result.value);
             lastContentSignature = signature;
             messages.clear();
             messages.addAll(loaded);
             steps.clear();
             steps.addAll(loadedSteps);
             usage = loadedUsage;
-            if (silent) {
+            if (silent && !replacePreview && !refreshActions) {
                 // 自动刷新：原位更新列表，但副标题（模型/上下文）也要跟着变。
                 refreshSessionContent();
                 updateHeading();
             } else {
+                if (replacePreview) autoScrollToBottom = true;
                 renderSession("");
             }
+            recordFirstSync(currentPage);
         });
     }
 
@@ -1710,11 +2777,13 @@ public class MainActivity extends Activity {
         int signature = 17;
         signature = signature * 31 + messageList.size();
         for (Api.Message message : messageList) {
-            signature = signature * 31 + message.text.hashCode() + message.tools.size();
+            signature = signature * 31 + message.text.hashCode() + message.tools.size() + message.files.hashCode();
         }
         signature = signature * 31 + stepList.size();
         for (Api.Step step : stepList) {
-            signature = signature * 31 + step.status.hashCode() + step.result.hashCode();
+            signature = signature * 31 + step.status.hashCode() + step.result.hashCode()
+                    + step.name.hashCode() + step.detail.hashCode() + step.thinking.hashCode()
+                    + step.files.hashCode() + step.text.hashCode() + (int) step.seq;
         }
         signature = signature * 31 + (currentRunning ? 1 : 0);
         signature = signature * 31 + (currentAsk == null ? 0 : 7);
@@ -1726,6 +2795,7 @@ public class MainActivity extends Activity {
     }
 
     private void renderSessionError(String error) {
+        contentArea = null;
         WatchUi.Page page = ui.page();
         ui.heading(page, "读取失败", currentSessionTitle);
         ui.add(page, ui.text(error, 13, WatchUi.DANGER), 0, 12);
@@ -1745,7 +2815,11 @@ public class MainActivity extends Activity {
     }
 
     /** 重建会话页。hint 非空时在消息区顶部显示提示文字。 */
+    private boolean renderedRunning, renderedQuestion;
+
     private void renderSession(String hint) {
+        renderedRunning = currentRunning;
+        renderedQuestion = currentAsk != null;
         WatchUi.Page page = ui.page();
         contentArea = null;
         // 标题限制在一行内：圆屏的可视高度有限，长标题折行会把内容挤出屏幕。
@@ -2030,6 +3104,7 @@ public class MainActivity extends Activity {
     private List<MenuItem> menuForSession() {
         List<MenuItem> items = new ArrayList<>();
         items.add(new MenuItem("发消息", "给这个会话发一条", this::showCompose));
+        items.add(new MenuItem("电脑文档", "浏览磁盘和最近阅读", this::openDocuments));
         if (currentRunning) {
             items.add(new MenuItem("停止生成", "让 AI 立即停下", this::cancelRun));
             items.add(new MenuItem("排队消息", "查看 / 清空还没发出的消息", this::showQueue));
@@ -2047,8 +3122,22 @@ public class MainActivity extends Activity {
             renderSession("正在刷新…");
             loadSession(currentSessionId, false);
         }));
+        items.add(new MenuItem("时间线", "任务进度与时间脉络", this::showTimeline));
+        items.add(new MenuItem("上下文", "占用、历史与文件", this::showContext));
         items.add(new MenuItem("用量", "Token 与耗时", this::showUsage));
         items.add(new MenuItem("模型", "切换模型与推理强度", this::showModelPicker));
+        String modeSubtitle;
+        if (currentAgentPreset.isEmpty()) {
+            modeSubtitle = "选择标准模式、聊天模式等";
+        } else {
+            modeSubtitle = "当前：" + modeDisplayName(currentAgentPreset)
+                    + (currentAgentPresetSelectable ? " · 可切换" : " · 已固定");
+        }
+        items.add(new MenuItem("模式", modeSubtitle, this::showSessionModePicker));
+        String permissionSubtitle = currentPermissionPreset.isEmpty()
+                ? "修改当前会话的权限"
+                : "当前：" + permissionDisplayName(currentPermissionPreset);
+        items.add(new MenuItem("权限", permissionSubtitle, this::showSessionPermissionPicker));
         // 子任务与计划的入口**始终显示**：数据要等会话响应回来才有，按有无决定是否
         // 显示会让入口在数据到达前消失；点进去空列表也给了明确说明。
         items.add(new MenuItem("子任务", "这个会话派生的子智能体", this::openSubagentPage));
@@ -2074,12 +3163,14 @@ public class MainActivity extends Activity {
     /** 项目列表页的操作菜单。 */
     private List<MenuItem> menuForProjects() {
         List<MenuItem> items = new ArrayList<>();
+        items.add(new MenuItem("电脑文档", "浏览磁盘和最近阅读", this::openDocuments));
         items.add(new MenuItem("新建会话", "在这台电脑上开一个新会话", this::createSession));
         // 分类方式：三种视图都在这一个入口里循环切换，选中后记住偏好。
         String mode = store.listMode();
         String current = "workspace".equals(mode) ? "按工作区" : ("time".equals(mode) ? "按时间" : "按进行状态");
         items.add(new MenuItem("分类方式", "当前：" + current + "（点一下换一种）", this::cycleListMode));
         items.add(new MenuItem("全部会话", "不分组，看所有会话", () -> {
+            expandedList = true;
             currentProject = ALL_SESSIONS;
             resetScroll();
             showSessionList();
@@ -2097,6 +3188,52 @@ public class MainActivity extends Activity {
         items.add(new MenuItem("设置", "连接地址与配对", this::showConnect));
         items.add(new MenuItem("断开连接", "清除配对，重新配一次", this::disconnect));
         return items;
+    }
+
+    private Documents documents;
+
+    private void openDocuments() {
+        openDocuments("");
+    }
+
+    private void openLink(String path) {
+        if (FileLinks.web(path)) {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(path))
+                        .addCategory(Intent.CATEGORY_BROWSABLE));
+            } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                showToast("手表上没有可用的浏览器");
+            }
+        } else if (!path.isEmpty()) openDocuments(path);
+    }
+
+    private void openDocuments(String path) {
+        boolean fromSession = onSessionPage;
+        boolean restoreEditing = editing;
+        WatchUi.Page origin = currentPage;
+        int scroll = currentScroll();
+        String session = fromSession ? currentSessionId : sessions.isEmpty() ? "" : sessions.get(0).id;
+        onSessionPage = onRemotePage = onSubagentPage = onPlanPage = false;
+        onFilePage = editing = true;
+        documents = new Documents(this, ui, api, snapshotScope(), session, page -> {
+            resetScroll();
+            render(page);
+        }, () -> {
+            documents = null;
+            onFilePage = editing = false;
+            resetScroll();
+            if (fromSession && !path.isEmpty()) {
+                onSessionPage = true;
+                editing = restoreEditing;
+                render(origin);
+                origin.scroll.post(() -> origin.scroll.scrollTo(0, scroll));
+                refresh.removeCallbacks(sessionTicker);
+                refresh.postDelayed(sessionTicker, SESSION_REFRESH_MS);
+            } else if (fromSession) showSession(currentSessionId);
+            else showSessionList();
+        });
+        if (path.isEmpty()) documents.open();
+        else documents.preview(path);
     }
 
     /** 循环切换分类方式：工作区 → 时间 → 进行状态 → 工作区。 */
@@ -2121,8 +3258,7 @@ public class MainActivity extends Activity {
      * 入场为短时过渡（面板位移 + 遮罩淡入，共约 180ms），手表性能有限，不做复杂转场。
      */
     private void showActionMenu(List<MenuItem> items) {
-        if (isFinishing() || destroyed || menuOpen) return;
-        menuOpen = true;
+        if (isFinishing() || destroyed || menuOverlay != null) return;
         final FrameLayout overlay = new FrameLayout(this);
         overlay.setBackgroundColor(0xB3000000);
 
@@ -2164,6 +3300,7 @@ public class MainActivity extends Activity {
         if (rootView instanceof android.view.ViewGroup) {
             ((android.view.ViewGroup) rootView).addView(overlay,
                     new android.view.ViewGroup.LayoutParams(-1, -1));
+            menuOverlay = overlay;
         }
 
         // 入场：面板从右外侧滑入，遮罩淡入。
@@ -2174,17 +3311,17 @@ public class MainActivity extends Activity {
         panel.animate().translationX(0f).alpha(1f).setDuration(180).start();
     }
 
-    /** 关闭菜单：面板滑出右侧、遮罩淡出，结束后移除视图。 */
+    /** 关闭菜单：面板滑出右侧、遮罩淡出；菜单状态立即释放，动画结束只负责移除视图。 */
     private void dismissMenu(final View overlay, final View panel) {
+        if (overlay == null) return;
+        if (menuOverlay == overlay) menuOverlay = null;
         if (overlay.getParent() == null) {
-            menuOpen = false;
             return;
         }
         panel.animate().translationX(panel.getWidth()).alpha(0.6f).setDuration(150).start();
         overlay.animate().alpha(0f).setDuration(150).withEndAction(() -> {
             android.view.ViewGroup parent = (android.view.ViewGroup) overlay.getParent();
             if (parent != null) parent.removeView(overlay);
-            menuOpen = false;
         }).start();
     }
 
@@ -2259,30 +3396,91 @@ public class MainActivity extends Activity {
      *
      * 折叠分两级：组卡片点开是这次连续调用的清单，再点某一条才看它的参数与结果。
      */
+    private void collapseProcess() {
+        openRows.clear();
+        openGroups.clear();
+    }
+
     private void renderSteps(LinearLayout container) {
         if (steps.isEmpty()) {
             container.addView(ui.text("还没有内容", 12, WatchUi.MUTED));
             return;
         }
+        for (int start = 0; start < steps.size();) {
+            int end = start + 1;
+            while (end < steps.size() && !"user".equals(steps.get(end).role)) end++;
+            if ("user".equals(steps.get(start).role)) {
+                renderRange(container, start, start + 1);
+                start++;
+            }
+            int answer = end - 1;
+            while (answer >= start && ("tool".equals(steps.get(answer).kind)
+                    || steps.get(answer).text.trim().isEmpty())) answer--;
+            if ((end < steps.size() || (!currentRunning && currentAsk == null)) && answer >= start) {
+                List<Api.Step> process = new ArrayList<>();
+                for (int j = start; j < end; j++) {
+                    Api.Step row = steps.get(j);
+                    if (j != answer && (!row.text.isEmpty() || !row.thinking.isEmpty() || "tool".equals(row.kind)))
+                        process.add(row);
+                }
+                Api.Step reply = steps.get(answer);
+                if (!process.isEmpty()) {
+                    String key = "process:" + reply.seq;
+                    final int first = start, last = answer, limit = end;
+                    LinearLayout detail = new LinearLayout(this);
+                    detail.setOrientation(LinearLayout.VERTICAL);
+                    String label = "过程 · " + process.size() + " 步";
+                    boolean expanded = openGroups.contains(key);
+                    TextView button = ui.button(label + (expanded ? " ▴" : " ▾"), false, () -> {});
+                    Runnable fill = () -> {
+                        renderRange(detail, first, last);
+                        renderRange(detail, last + 1, limit);
+                    };
+                    if (expanded) fill.run();
+                    detail.setVisibility(expanded ? View.VISIBLE : View.GONE);
+                    button.setOnClickListener(v -> {
+                        boolean open = detail.getVisibility() != View.VISIBLE;
+                        if (open && detail.getChildCount() == 0) fill.run();
+                        if (open) openGroups.add(key); else openGroups.remove(key);
+                        detail.setVisibility(open ? View.VISIBLE : View.GONE);
+                        button.setText(label + (open ? " ▴" : " ▾"));
+                    });
+                    addTo(container, button, 0, 5);
+                    addTo(container, detail, 0, 0);
+                }
+                for (int j = start; j < end; j++) {
+                    Api.Step row = steps.get(j);
+                    if (j == answer) renderRange(container, j, j + 1);
+                    else if (!row.files.isEmpty() && !"tool".equals(row.kind)) {
+                        Api.Step links = new Api.Step();
+                        links.files.addAll(row.files);
+                        addTo(container, messageBubble(links), 0, 6);
+                    }
+                }
+            } else renderRange(container, start, end);
+            start = end;
+        }
+    }
+
+
+    private void renderRange(LinearLayout container, int start, int end) {
         List<Api.Step> group = new ArrayList<>();
         List<Api.Step> thoughts = new ArrayList<>();
-        for (int i = 0; i < steps.size(); i++) {
+        for (int i = start; i < end; i++) {
             Api.Step step = steps.get(i);
 
             // 「思考」是独立的一步（中继把它从正文里拆出来了）。
             // 与工具调用用同一套交互：平时收成一行「思考 N 条」，点开列出清单，
             // 再点某一条才看全文。这样长会话里不会被大段推理淹掉，
             // 也不会像以前那样因为塞进正文而被截断。
-            if ("thinking".equals(step.kind)) {
-                thoughts.add(step);
-                continue;
-            }
+            if (!step.thinking.isEmpty()) thoughts.add(step);
+            if ("thinking".equals(step.kind)) continue;
 
             if ("tool".equals(step.kind)) {
                 group.add(step);
                 continue;
             }
-            if (step.text.trim().isEmpty()) continue;
+            if (step.text.trim().isEmpty() && step.files.isEmpty()) continue;
 
             // 正文本身是一道分隔：先把上一段的思考与工具调用各自收成一坨。
             if (!thoughts.isEmpty()) {
@@ -2351,8 +3549,9 @@ public class MainActivity extends Activity {
             full.setTextSize(10);
             full.setTextColor(WatchUi.MUTED);
             full.setLineSpacing(ui.dp(1), 1f);
-            full.setText(Markdown.render(body, WatchUi.MUTED, WatchUi.ACCENT,
-                    WatchUi.MUTED, WatchUi.SURFACE_HI));
+            if (group.size() == 1 && openGroups.contains(key)) openRows.add(rowKey);
+            if (openRows.contains(rowKey)) full.setText(Markdown.render(body, WatchUi.MUTED,
+                    WatchUi.ACCENT, WatchUi.MUTED, WatchUi.SURFACE_HI));
             full.setPadding(ui.dp(2), ui.dp(4), 0, ui.dp(4));
             full.setVisibility(View.GONE);
             rowBox.addView(full);
@@ -2361,6 +3560,8 @@ public class MainActivity extends Activity {
             rowBox.setClickable(true);
             rowBox.setOnClickListener(v -> {
                 boolean open = full.getVisibility() != View.VISIBLE;
+                if (open && full.length() == 0) full.setText(Markdown.render(body, WatchUi.MUTED,
+                        WatchUi.ACCENT, WatchUi.MUTED, WatchUi.SURFACE_HI));
                 full.setVisibility(open ? View.VISIBLE : View.GONE);
                 line.setVisibility(open ? View.GONE : View.VISIBLE);
                 if (open) openRows.add(rowKey);
@@ -2378,10 +3579,14 @@ public class MainActivity extends Activity {
 
         final TextView summary = summaryView;
         final TextView toggleView = toggle;
-        toggle.setOnClickListener(v -> toggleThinking(key, list, summary, toggleView));
-        // 标题与摘要也能开合，整块卡片区域都可用，不必精确点「展开」两个字。
-        header.setOnClickListener(v -> toggleThinking(key, list, summary, toggleView));
-        summary.setOnClickListener(v -> toggleThinking(key, list, summary, toggleView));
+        View.OnClickListener expand = v -> {
+            if (group.size() == 1 && list.getVisibility() != View.VISIBLE
+                    && details.get(0).getVisibility() == View.GONE) ((View) lines.get(0).getParent()).performClick();
+            toggleThinking(key, list, summary, toggleView);
+        };
+        toggle.setOnClickListener(expand);
+        header.setOnClickListener(expand);
+        summary.setOnClickListener(expand);
 
         restoreThinking(key, list, summary, toggle, details, lines);
         return card;
@@ -2467,7 +3672,33 @@ public class MainActivity extends Activity {
                 user ? WatchUi.ON_ACCENT : WatchUi.ACCENT,
                 user ? WatchUi.ON_ACCENT : WatchUi.MUTED,
                 WatchUi.SURFACE_HI);
-        return ui.bubbleRich(rendered, user);
+        java.util.LinkedHashSet<String> links = FileLinks.scan(step.text);
+        for (String file : step.files) links.add(FileLinks.target(file));
+        links.remove("");
+        SpannableStringBuilder body = new SpannableStringBuilder(rendered);
+        for (android.text.Annotation span : body.getSpans(0, body.length(), android.text.Annotation.class)) {
+            if (!"href".equals(span.getKey())) continue;
+            String target = FileLinks.target(span.getValue());
+            if (target.isEmpty()) continue;
+            body.setSpan(new android.text.style.ClickableSpan() {
+                @Override public void onClick(View view) { openLink(target); }
+                @Override public void updateDrawState(android.text.TextPaint paint) {
+                    paint.setUnderlineText(true);
+                    paint.setColor(user ? WatchUi.ON_ACCENT : WatchUi.ACCENT);
+                }
+            }, body.getSpanStart(span), body.getSpanEnd(span), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            links.remove(target);
+        }
+        if (links.isEmpty()) return ui.bubbleRich(body, user);
+        LinearLayout group = new LinearLayout(this);
+        group.setOrientation(LinearLayout.VERTICAL);
+        if (body.length() > 0) group.addView(ui.bubbleRich(body, user));
+        for (String link : links) {
+            String name = link.substring(Math.max(link.lastIndexOf('/'), link.lastIndexOf('\\'))+1);
+            addTo(group, ui.row(name.isEmpty() ? link : name, FileLinks.web(link) ? "浏览器打开" : "打开文件",
+                    () -> openLink(link)), 4, 0);
+        }
+        return group;
     }
 
     /**
@@ -2514,51 +3745,56 @@ public class MainActivity extends Activity {
         list.setVisibility(View.GONE);
         final List<View> rowDetails = new ArrayList<>();
         final List<View> rowLines = new ArrayList<>();
-        for (int i = 0; i < group.size(); i++) {
-            final Api.Step step = group.get(i);
-            final String rowKey = key + "#" + i;
-            // 整行可点：点标题、点描述、点行的空白处都算「这一条」。
-            // 只把监听器挂在标题那一小块上时，点行内其它位置会落到外层卡片上，
-            // 结果是「想展开这一条，却把整组收了起来」。
-            LinearLayout rowBox = new LinearLayout(this);
-            rowBox.setOrientation(LinearLayout.VERTICAL);
-            rowBox.setMinimumHeight(ui.dp(48));
+        Runnable populate = () -> {
+            if (list.getChildCount() != 0) return;
+            for (int i = 0; i < group.size(); i++) {
+                final Api.Step step = group.get(i);
+                final String rowKey = key + "#" + i;
+                // 整行可点：点标题、点描述、点行的空白处都算「这一条」。
+                // 只把监听器挂在标题那一小块上时，点行内其它位置会落到外层卡片上，
+                // 结果是「想展开这一条，却把整组收了起来」。
+                LinearLayout rowBox = new LinearLayout(this);
+                rowBox.setOrientation(LinearLayout.VERTICAL);
+                rowBox.setMinimumHeight(ui.dp(48));
 
-            LinearLayout rowHead = new LinearLayout(this);
-            rowHead.setOrientation(LinearLayout.HORIZONTAL);
-            rowHead.setPadding(0, ui.dp(5), 0, 0);
-            rowHead.addView(ui.chip(statusMark(step), statusColor(step)));
-            String label = step.label.isEmpty() ? "工具" : step.label;
-            rowHead.addView(ui.text(" " + label, 11, WatchUi.FG));
-            rowBox.addView(rowHead);
+                LinearLayout rowHead = new LinearLayout(this);
+                rowHead.setOrientation(LinearLayout.HORIZONTAL);
+                rowHead.setPadding(0, ui.dp(5), 0, 0);
+                rowHead.addView(ui.chip(statusMark(step), statusColor(step)));
+                String label = step.label.isEmpty() ? "工具" : step.label;
+                rowHead.addView(ui.text(" " + label, 11, WatchUi.FG));
+                rowBox.addView(rowHead);
 
-            String detailLine = step.detail.isEmpty() ? firstLine(step.result) : shortenPaths(step.detail);
-            TextView line = ui.text(detailLine, 10, WatchUi.MUTED);
-            line.setPadding(ui.dp(2), ui.dp(3), 0, 0);
-            line.setMaxLines(2);
-            line.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            rowBox.addView(line);
+                String detailLine = step.detail.isEmpty() ? firstLine(step.result) : shortenPaths(step.detail);
+                TextView line = ui.text(detailLine, 10, WatchUi.MUTED);
+                line.setPadding(ui.dp(2), ui.dp(3), 0, 0);
+                line.setMaxLines(2);
+                line.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                rowBox.addView(line);
 
-            // 第二级：单条工具的参数、改动文件与结果。
-            TextView full = ui.text(toolDetailText(step), 10,
-                    step.isError ? WatchUi.DANGER : WatchUi.MUTED);
-            full.setPadding(ui.dp(2), ui.dp(4), 0, 0);
-            full.setVisibility(View.GONE);
-            rowBox.addView(full);
+                // 第二级：单条工具的参数、改动文件与结果。
+                TextView full = ui.text(openRows.contains(rowKey) ? toolDetailText(step) : "", 10,
+                        step.isError ? WatchUi.DANGER : WatchUi.MUTED);
+                full.setPadding(ui.dp(2), ui.dp(4), 0, 0);
+                full.setVisibility(View.GONE);
+                rowBox.addView(full);
 
-            rowBox.setFocusable(true);
-            rowBox.setClickable(true);
-            rowBox.setOnClickListener(v -> {
-                boolean open = full.getVisibility() != View.VISIBLE;
-                full.setVisibility(open ? View.VISIBLE : View.GONE);
-                line.setVisibility(open ? View.GONE : View.VISIBLE);
-                if (open) openRows.add(rowKey);
-                else openRows.remove(rowKey);
-            });
-            rowDetails.add(full);
-            rowLines.add(line);
-            list.addView(rowBox);
-        }
+                rowBox.setFocusable(true);
+                rowBox.setClickable(true);
+                rowBox.setOnClickListener(v -> {
+                    boolean open = full.getVisibility() != View.VISIBLE;
+                    if (open && full.length() == 0) full.setText(toolDetailText(step));
+                    full.setVisibility(open ? View.VISIBLE : View.GONE);
+                    line.setVisibility(open ? View.GONE : View.VISIBLE);
+                    if (open) openRows.add(rowKey);
+                    else openRows.remove(rowKey);
+                });
+                rowDetails.add(full);
+                rowLines.add(line);
+                list.addView(rowBox);
+            }
+        };
+        if (openGroups.contains(key)) populate.run();
         card.addView(list);
 
         TextView toggle = ui.text(group.size() > 1 ? "展开 " + group.size() + " 项 ▾" : "展开 ▾", 10, WatchUi.ACCENT);
@@ -2578,7 +3814,10 @@ public class MainActivity extends Activity {
         View.OnClickListener toggleGroup = v -> {
             // 参数是「目标状态」：当前可见说明该收起，不可见说明该展开。
             boolean targetOpen = list.getVisibility() != View.VISIBLE;
-            if (targetOpen) openGroups.add(key);
+            if (targetOpen) {
+                populate.run();
+                openGroups.add(key);
+            }
             else {
                 openGroups.remove(key);
                 // 收起整组时连带收起内部明细，下次打开是干净的清单。
@@ -2607,7 +3846,7 @@ public class MainActivity extends Activity {
     /** 组内第一条工具步骤的位置与名字，用于在多次重建之间认出同一组。 */
     private static String groupKey(List<Api.Step> group) {
         Api.Step first = group.get(0);
-        return first.seq + ":" + group.size() + ":" + first.name;
+        return first.seq + ":" + first.name;
     }
 
     /** 还原展开状态：直接设可见性，不做动画，否则整屏重建时会在每张卡片上闪一遍。 */
@@ -2856,6 +4095,7 @@ public class MainActivity extends Activity {
         // 进过子任务对话后 currentSessionId 已经指向子会话，这里必须显式回到父会话，
         // 否则「返回会话」会把用户送回刚才那个子任务。
         if (!subagentParentId.isEmpty()) {
+            currentParent = currentChildMode = "";
             currentSessionId = subagentParentId;
             currentSessionTitle = subagentParentTitle;
             store.setLastSession(currentSessionId, currentSessionTitle);
@@ -2872,6 +4112,8 @@ public class MainActivity extends Activity {
         editing = false;
         // showSession 会把返回目标重置成「项目列表」，因此子任务标记要在它之后设。
         showSession(subagent.id);
+        currentParent = subagentParentId;
+        currentChildMode = subagent.mode;
         sessionReturnTo = "subagents";
         // showSession 的标题取自会话列表，子任务不在那个列表里，这里补上。
         currentSessionTitle = subagent.label;
@@ -3221,8 +4463,9 @@ public class MainActivity extends Activity {
             return;
         }
         for (Api.Message message : messages) {
-            if (message.text.trim().isEmpty()) continue;
+            if (message.text.trim().isEmpty() && message.files.isEmpty()) continue;
             Api.Step step = new Api.Step();
+            step.files.addAll(message.files);
             step.role = message.role;
             step.text = message.text;
             addTo(container, messageBubble(step), 0, 6);
@@ -3286,7 +4529,195 @@ public class MainActivity extends Activity {
 
     // ---------------------------------------------------------- 用量与模型
 
-    /** 用量页：token 消耗、上下文占用、耗时统计。 */
+    private boolean timelineLoaded;
+    private int timelineFilter;
+    private boolean timelineReports;
+    private String timelineTree;
+    private final java.util.Set<String> foldedTasks = new java.util.HashSet<>();
+
+    private void showTimeline() {
+        editing = true;
+        resetScroll();
+        timelineLoaded = false;
+        timelineFilter = 0;
+        timelineReports = false;
+        timelineTree = "";
+        foldedTasks.clear();
+        drawTimeline(null, "正在读取时间线…");
+        fetchTimeline(currentPage, currentSessionId);
+    }
+
+    private void fetchTimeline(WatchUi.Page origin, String session) {
+        if (destroyed || !editing || currentPage != origin || !session.equals(currentSessionId)) return;
+        api.get(baseUrl(), "/api/timeline?id=" + Api.urlEncode(session), store.token(), result -> {
+            if (destroyed || !editing || currentPage != origin || !session.equals(currentSessionId)) return;
+            if (menuOverlay == null && (!timelineLoaded || !recentlyTouched())) {
+                if (result.ok) {
+                    timelineLoaded = true;
+                    drawTimeline(result.value.optJSONObject("timeline"), "");
+                } else if (!timelineLoaded) drawTimeline(null, result.error + " · 正在重试");
+                else showToast(result.error);
+            }
+            WatchUi.Page next = currentPage;
+            refresh.postDelayed(() -> fetchTimeline(next, session), 6000);
+        });
+    }
+
+    private void drawTimeline(JSONObject view, String hint) {
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "时间线", clipLine(currentSessionTitle, 18));
+        JSONArray trees = view == null ? null : view.optJSONArray("trees");
+        JSONArray reports = view == null ? null : view.optJSONArray("reports");
+        int count = reports == null ? 0 : reports.length();
+        if (!hint.isEmpty()) ui.add(page, ui.text(hint, 12, WatchUi.MUTED), 0, 6);
+        Runnable redraw = () -> {
+            drawTimeline(view, "");
+            WatchUi.Page next = currentPage;
+            String id = currentSessionId;
+            refresh.postDelayed(() -> fetchTimeline(next, id), 6000);
+        };
+        if (count > 0) ui.add(page, ui.button(timelineReports ? "返回任务" : "时间脉络 · " + count,
+                false, () -> { timelineReports = !timelineReports; resetScroll(); redraw.run(); }), 0, 6);
+        if (timelineReports && count > 0) {
+            for (int i = count - 1; i >= 0; i--) {
+                JSONObject report = reports.optJSONObject(i);
+                if (report == null) continue;
+                JSONObject summary = report.optJSONObject("summary");
+                if (summary == null) continue;
+                long at = report.optLong("createdAt", report.optLong("end"));
+                LinearLayout card = ui.card();
+                card.addView(ui.text(at > 0 ? android.text.format.DateFormat.format("MM-dd HH:mm", at).toString()
+                        : "阶段 " + (i + 1), 12, WatchUi.ACCENT));
+                reportLines(card, summary, "progress", "进展");
+                reportLines(card, summary, "uncertainties", "待确认");
+                reportLines(card, summary, "userActions", "待操作");
+                ui.add(page, card, 0, 7);
+            }
+        } else if (trees != null && trees.length() > 0) {
+            String selected = timelineTree.isEmpty() ? view.optString("activeTreeId") : timelineTree;
+            int index = trees.length() - 1;
+            for (int i = 0; i < trees.length(); i++) {
+                JSONObject item = trees.optJSONObject(i);
+                if (item != null && selected.equals(item.optString("id"))) index = i;
+            }
+            JSONObject tree = trees.optJSONObject(index);
+            if (tree != null) {
+                Timeline root = Timeline.tree(tree);
+                LinearLayout card = ui.card();
+                card.addView(ui.text(tree.optString("title"), 14, WatchUi.FG));
+                card.addView(ui.text(root.label() + " · " + root.percent() + " · " + root.done + "/" + root.total, 12, WatchUi.ACCENT));
+                android.widget.ProgressBar bar = new android.widget.ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+                bar.setMax(10000);
+                bar.setProgress((int)Math.round(root.progress * 10000));
+                card.addView(bar);
+                long start = tree.optLong("createdAt");
+                long elapsed = (root.done == root.total ? tree.optLong("lastTaskUpdate", start) : System.currentTimeMillis()) - start;
+                if (start > 0 && elapsed > 0) card.addView(ui.text("已用 " + formatDuration(elapsed), 11, WatchUi.MUTED));
+                long left = root.remaining;
+                if (left < 0 && root.progress > 0 && start > 0 && root.active > 0)
+                    left = Math.round(elapsed * (1 - root.progress) / root.progress);
+                if (left > 0) card.addView(ui.text("预计剩余 " + formatDuration(left) + " · "
+                        + android.text.format.DateFormat.format("HH:mm", System.currentTimeMillis() + left) + " 完成", 11, WatchUi.MUTED));
+                ui.add(page, card, 0, 6);
+                if (trees.length() > 1) {
+                    int next = (index + 1) % trees.length();
+                    ui.add(page, ui.button("切换任务 " + (index + 1) + "/" + trees.length(), false, () -> {
+                        timelineTree = trees.optJSONObject(next).optString("id");
+                        foldedTasks.clear();
+                        redraw.run();
+                    }), 0, 5);
+                }
+                String[] filters = {"全部 " + root.total, "未完成 " + (root.total - root.done), "进行中 " + root.active};
+                ui.add(page, ui.button(filters[timelineFilter] + "  ⇄", false, () -> {
+                    timelineFilter = (timelineFilter + 1) % 3;
+                    redraw.run();
+                }), 0, 6);
+                if (count > 0 && reports.optJSONObject(count - 1) != null) {
+                    JSONObject summary = reports.optJSONObject(count - 1).optJSONObject("summary");
+                    if (summary != null) reportLines(page.content, summary, "userActions", "待操作");
+                }
+                if (currentAsk != null) ui.add(page, ui.button("待操作 · 返回会话回答", true, this::returnToSessionFromOptions), 0, 6);
+                for (Timeline child : root.children) timelineRow(page, child, 0, redraw);
+                if (!root.matches(timelineFilter)) ui.add(page, ui.text("没有符合条件的任务", 11, WatchUi.MUTED), 0, 6);
+            }
+        } else if (hint.isEmpty()) ui.add(page, ui.text("当前会话没有任务时间线", 12, WatchUi.MUTED), 0, 6);
+        bindSessionOptionSwipe(page);
+        render(page);
+    }
+
+    private void reportLines(LinearLayout box, JSONObject report, String key, String title) {
+        JSONArray lines = report.optJSONArray(key);
+        if (lines == null || lines.length() == 0) return;
+        box.addView(ui.text(title, 12, "userActions".equals(key) ? WatchUi.WARN : WatchUi.ACCENT));
+        for (int i = 0; i < lines.length(); i++) box.addView(ui.text(lines.optString(i), 11, WatchUi.FG));
+    }
+
+    private void timelineRow(WatchUi.Page page, Timeline node, int depth, Runnable redraw) {
+        if (!node.matches(timelineFilter)) return;
+        JSONObject data = node.data;
+        String id = data.optString("id");
+        boolean branch = !node.children.isEmpty();
+        boolean folded = foldedTasks.contains(id);
+        LinearLayout card = ui.card();
+        String lead = depth == 0 ? "" : "└ ";
+        card.addView(ui.text(lead + data.optString("title") + (branch ? folded ? " ▸" : " ▾" : ""), 12, WatchUi.FG));
+        card.addView(ui.text(node.label() + " · " + node.percent() + (branch ? " · " + node.done + "/" + node.total : ""),
+                11, node.active > 0 ? WatchUi.ACCENT : "blocked".equals(node.state) ? WatchUi.WARN : WatchUi.MUTED));
+        String note = data.optString("note");
+        if (!note.isEmpty()) card.addView(ui.text(note, 11, WatchUi.MUTED));
+        if (!branch && folded) for (String key : new String[]{"description", "details"}) {
+            String text = data.optString(key);
+            if (!text.isEmpty()) card.addView(ui.text(text, 11, WatchUi.FG));
+        }
+        card.setOnClickListener(v -> {
+            if (folded) foldedTasks.remove(id); else foldedTasks.add(id);
+            redraw.run();
+        });
+        ui.add(page, card, 0, 5);
+        if (!folded) for (Timeline child : node.children) timelineRow(page, child, depth + 1, redraw);
+    }
+
+    private void showContext() {
+        editing = true;
+        resetScroll();
+        WatchUi.Page page = ui.page();
+        ui.heading(page, "上下文", clipLine(currentSessionTitle, 18));
+        if (usage != null && usage.contextWindow > 0) {
+            LinearLayout card = ui.card();
+            card.addView(ui.text("占用 " + usage.percent + "%", 14, WatchUi.ACCENT));
+            card.addView(usageRow("已用", formatTokens(usage.pressureTokens)));
+            card.addView(usageRow("可用", formatTokens(Math.max(0, usage.contextWindow - usage.pressureTokens))));
+            card.addView(usageRow("容量", formatTokens(usage.contextWindow)));
+            card.addView(usageRow("系统提示", formatTokens(usage.systemTokens)));
+            card.addView(usageRow("工具定义", formatTokens(usage.toolsTokens)));
+            card.addView(usageRow("对话消息", formatTokens(usage.messageTokens)));
+            ui.add(page, card, 0, 8);
+        } else ui.add(page, ui.text("电脑尚未返回上下文用量", 11, WatchUi.MUTED), 0, 8);
+        java.util.Set<String> paths = new java.util.LinkedHashSet<>();
+        for (Api.FileEntry file : sessionFiles) paths.add(file.path);
+        for (Api.Step step : steps) paths.addAll(step.files);
+        paths.remove("");
+        ui.add(page, ui.text("相关文件 · " + paths.size(), 12, WatchUi.ACCENT), 0, 5);
+        for (String path : paths) ui.add(page, ui.button(new java.io.File(path.replace('\\','/')).getName(),
+                false, () -> openLink(path)), 0, 4);
+        ui.add(page, ui.text("可见历史 · 最近在前", 12, WatchUi.ACCENT), 6, 4);
+        ui.add(page, ui.text("仅列出已加载的内容，模型实际收到的历史可能经过压缩。", 10, WatchUi.MUTED), 0, 5);
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Api.Message message = messages.get(i);
+            if (message.text.trim().isEmpty()) continue;
+            String who = "user".equals(message.role) ? "你" : "AI";
+            TextView row = ui.text(who + " · " + cut(message.text, 90), 12, WatchUi.FG);
+            row.setOnClickListener(v -> {
+                boolean expand = row.getTag() == null;
+                row.setTag(expand ? Boolean.TRUE : null);
+                row.setText(who + " · " + (expand ? message.text : cut(message.text, 90)));
+            });
+            ui.add(page, row, 3, 7);
+        }
+        bindSessionOptionSwipe(page);
+        render(page);
+    }
+
     private void showUsage() {
         onSessionPage = true;
         editing = true;
@@ -3334,6 +4765,7 @@ public class MainActivity extends Activity {
             editing = false;
             renderSession("");
         }), 0, 0);
+        bindSessionOptionSwipe(page);
         render(page);
     }
 
@@ -3389,8 +4821,9 @@ public class MainActivity extends Activity {
         modelProviders.clear();
         modelDefault = null;
         renderModelLoading();
+        final WatchUi.Page loadingPage = currentPage;
         api.get(baseUrl(), "/api/models", store.token(), result -> {
-            if (destroyed) return;
+            if (destroyed || currentPage != loadingPage) return;
             if (!result.ok) {
                 renderModelError(result.error);
                 return;
@@ -3458,6 +4891,7 @@ public class MainActivity extends Activity {
         WatchUi.Page page = ui.page();
         ui.heading(page, "选择模型", "正在读取…");
         ui.add(page, ui.text("从电脑获取可用模型列表", 12, WatchUi.MUTED), 0, 0);
+        bindSessionOptionSwipe(page);
         render(page);
     }
 
@@ -3469,6 +4903,7 @@ public class MainActivity extends Activity {
             editing = false;
             renderSession("");
         }), 0, 0);
+        bindSessionOptionSwipe(page);
         render(page);
     }
 
@@ -3488,6 +4923,7 @@ public class MainActivity extends Activity {
             editing = false;
             renderSession("");
         }), 4, 0);
+        bindSessionOptionSwipe(page);
         render(page);
         page.scroll.post(() -> page.scroll.scrollTo(0, scrollTo));
     }
@@ -3525,6 +4961,7 @@ public class MainActivity extends Activity {
             }), 0, 7);
         }
         ui.add(page, ui.button("返回供应商", false, () -> renderProviderPicker(0)), 4, 0);
+        bindSessionOptionSwipe(page);
         render(page);
         page.scroll.post(() -> page.scroll.scrollTo(0, scrollTo));
     }
@@ -3540,6 +4977,7 @@ public class MainActivity extends Activity {
             ui.add(page, ui.row(effortName(effort), subtitle, () -> applyModel(provider.provider, model.id, effort)), 0, 7);
         }
         ui.add(page, ui.button("返回模型", false, () -> renderModelList(provider, 0)), 4, 0);
+        bindSessionOptionSwipe(page);
         render(page);
         page.scroll.post(() -> page.scroll.scrollTo(0, scrollTo));
     }
@@ -3549,7 +4987,9 @@ public class MainActivity extends Activity {
         WatchUi.Page page = ui.page();
         ui.heading(page, "切换中…", provider + "/" + model);
         ui.add(page, ui.text("正在通知电脑切换模型", 12, WatchUi.MUTED), 0, 0);
+        bindSessionOptionSwipe(page);
         render(page);
+        final WatchUi.Page switchingPage = page;
 
         JSONObject body = new JSONObject();
         try {
@@ -3562,7 +5002,7 @@ public class MainActivity extends Activity {
         }
 
         api.post(baseUrl(), "/api/model", store.token(), body, result -> {
-            if (destroyed) return;
+            if (destroyed || currentPage != switchingPage) return;
             if (!result.ok) {
                 WatchUi.Page failed = ui.page();
                 ui.heading(failed, "切换失败", "");
@@ -3571,6 +5011,7 @@ public class MainActivity extends Activity {
                     editing = false;
                     renderSession("");
                 }), 0, 0);
+                bindSessionOptionSwipe(failed);
                 render(failed);
                 return;
             }
@@ -3642,16 +5083,54 @@ public class MainActivity extends Activity {
         input.setImeOptions(EditorInfo.IME_ACTION_SEND);
         ui.add(page, input, 0, 9);
 
-        ui.add(page, ui.button("发送", true, () -> {
+        final TextView status = ui.text("", 12, WatchUi.WARN);
+        ui.add(page, status, 0, 4);
+        final String session = currentSessionId;
+        final JSONObject draft = new JSONObject();
+        Runnable send = () -> {
             String text = input.getText().toString().trim();
-            if (text.isEmpty()) return;
-            sendMessage(text);
-        }), 0, 7);
-
-        ui.add(page, ui.button("取消", false, () -> {
+            if (text.isEmpty() || !input.isEnabled() || currentPage != page) return;
+            try {
+                if (!text.equals(draft.optString("text"))) {
+                    draft.put("requestId", java.util.UUID.randomUUID().toString());
+                    draft.put("sessionId", session);
+                    draft.put("parentId", currentParent);
+                    draft.put("subagentMode", currentChildMode);
+                    draft.put("text", text);
+                    boolean steer = remoteBridge == null ? currentRunning : remoteBridge.feed.running(session, currentRunning);
+                    draft.put("mode", steer ? "steer" : "queue");
+                }
+            } catch (Exception error) { status.setText("无法准备消息"); return; }
+            input.setEnabled(false);
+            status.setText("steer".equals(draft.optString("mode")) ? "正在插话…" : "正在发送…");
+            api.post(baseUrl(), "/api/send", store.token(), draft, result -> {
+                if (destroyed || currentPage != page || !session.equals(currentSessionId)) return;
+                if (!result.ok) {
+                    input.setEnabled(true);
+                    status.setText(result.error + " · 原文已保留，可重试");
+                    return;
+                }
+                editing = false;
+                autoScrollToBottom = true;
+                renderSession("已提交，正在同步…");
+                loadSession(session, false);
+            });
+        };
+        input.setOnEditorActionListener((v, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_SEND) return false;
+            send.run();
+            return true;
+        });
+        ui.add(page, ui.button("发送", true, send), 0, 7);
+        Runnable cancel = () -> {
+            if (!input.isEnabled()) return;
             editing = false;
-            showSession(currentSessionId);
-        }), 0, 0);
+            renderSession("");
+            loadSession(session, true);
+        };
+        ui.add(page, ui.button("取消", false, cancel), 0, 0);
+        page.setOnSwipeRight(cancel);
+        resetScroll();
         render(page);
         input.requestFocus();
         input.postDelayed(() -> {
@@ -3660,28 +5139,7 @@ public class MainActivity extends Activity {
         }, 250);
     }
 
-    private void sendMessage(String text) {
-        editing = false;
-        JSONObject body = new JSONObject();
-        try {
-            body.put("sessionId", currentSessionId);
-            body.put("text", text);
-            // 会话正在跑时发消息就是「插话」：DSH 用 steer 让新指令立刻生效，
-            // 而不是排队等这一轮结束。空闲时用默认排队即可。
-            body.put("mode", currentRunning ? "steer" : "queue");
-        } catch (Exception ignored) {
-            // 字符串不会失败
-        }
-        renderSession(currentRunning ? "正在插话…" : "正在发送…");
-        api.post(baseUrl(), "/api/send", store.token(), body, result -> {
-            if (destroyed || !onSessionPage) return;
-            if (!result.ok) {
-                renderSession("发送失败：" + result.error);
-                return;
-            }
-            loadSession(currentSessionId, false);
-        });
-    }
+
 
     // -------------------------------------------------------------- 回答问题
 
@@ -3944,6 +5402,10 @@ public class MainActivity extends Activity {
     public boolean onKeyDown(int keyCode, KeyEvent event) {
         // 系统返回键回到会话列表，而不是直接退出应用。
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (documents != null) {
+                documents.back();
+                return true;
+            }
             if (onSessionPage) {
                 backToList();
                 return true;

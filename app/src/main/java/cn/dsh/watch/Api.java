@@ -163,8 +163,6 @@ final class Api {
         }
         pool.execute(() -> {
             try {
-                // 首次请求时通道可能还没建立，这里补一次连接（幂等）。
-                if (!bridge.isAvailable()) bridge.connect();
                 JSONObject value = bridge.request(method, path, query, body);
                 deliver(callback, Result.success(value));
             } catch (Exception error) {
@@ -327,8 +325,26 @@ final class Api {
         }
     }
 
+    /** 会话模式或权限选项。 */
+    static final class Preset {
+        String id = "";
+        String name = "";
+        String description = "";
+        boolean isDefault;
+        boolean broken;
+    }
+
+    /** 电脑端工作区。 */
+    static final class Workspace {
+        String id = "";
+        String name = "";
+        String path = "";
+        int sessions;
+    }
+
     /** 一个子智能体（父会话派生的子会话）。 */
     static final class Subagent {
+        String mode = "";
         String id = "";
         String label = "";
         /** running / done / idle / failed。 */
@@ -488,6 +504,7 @@ final class Api {
 
     /** 对话消息。 */
     static final class Message {
+        final List<String> files = new ArrayList<>();
         String role = "assistant";
         String text = "";
         /** 事件序号：思考卡片用它做展开状态的稳定键。 */
@@ -680,6 +697,45 @@ final class Api {
         return sessions;
     }
 
+    static List<Preset> parsePresets(JSONObject root, String arrayKey) {
+        List<Preset> out = new ArrayList<>();
+        JSONArray array = root == null ? null : root.optJSONArray(arrayKey);
+        if (array == null) return out;
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.optJSONObject(i);
+            if (item == null) continue;
+            Preset preset = new Preset();
+            preset.id = text(item, "id");
+            preset.name = text(item, "name");
+            preset.description = text(item, "description");
+            preset.isDefault = item.optBoolean("isDefault", false);
+            preset.broken = !text(item, "broken").isEmpty();
+            if (preset.id.isEmpty()) continue;
+            if (preset.name.isEmpty()) preset.name = preset.id;
+            out.add(preset);
+        }
+        return out;
+    }
+
+    static List<Workspace> parseWorkspaces(JSONObject root) {
+        List<Workspace> out = new ArrayList<>();
+        JSONArray array = root == null ? null : root.optJSONArray("workspaces");
+        if (array == null) return out;
+        for (int i = 0; i < array.length(); i++) {
+            JSONObject item = array.optJSONObject(i);
+            if (item == null) continue;
+            Workspace workspace = new Workspace();
+            workspace.id = text(item, "id");
+            workspace.name = text(item, "name");
+            workspace.path = text(item, "path");
+            workspace.sessions = item.optInt("sessions", 0);
+            if (workspace.id.isEmpty()) continue;
+            if (workspace.name.isEmpty()) workspace.name = workspace.id;
+            out.add(workspace);
+        }
+        return out;
+    }
+
     /** 解析按项目分组的视图。 */
     static List<Project> parseProjects(JSONObject root) {
         List<Project> projects = new ArrayList<>();
@@ -734,6 +790,7 @@ final class Api {
             Subagent subagent = new Subagent();
             subagent.id = text(item, "id");
             subagent.label = text(item, "label");
+            subagent.mode = text(item, "mode");
             subagent.state = text(item, "state");
             if (subagent.state.isEmpty()) subagent.state = "done";
             subagent.running = item.optBoolean("running", false);
@@ -1005,7 +1062,9 @@ final class Api {
                     if (!tool.isEmpty()) message.tools.add(tool);
                 }
             }
-            if (!message.text.trim().isEmpty() || !message.tools.isEmpty()) messages.add(message);
+            JSONArray files = item.optJSONArray("files");
+            if (files != null) for (int j=0; j<files.length(); j++) message.files.add(files.optString(j));
+            if (!message.text.trim().isEmpty() || !message.tools.isEmpty() || !message.files.isEmpty()) messages.add(message);
         }
         return messages;
     }

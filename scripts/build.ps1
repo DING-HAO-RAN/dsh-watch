@@ -120,7 +120,7 @@ try {
 
     # 逐类核对：缺一个都会在手表上变成 NoClassDefFoundError，必须在这里挡住。
     $expected = @('MainActivity', 'WatchUi', 'WatchUi$Page', 'Store', 'Api', 'Discovery', 
-                      'Theme', 'CodeView', 'RemoteBridge')
+                      'Theme', 'CodeView', 'RemoteBridge', 'RemoteHandoff', 'Documents', 'FileLinks', 'SessionFeed', 'Timeline')
     $classesDir = Join-Path $build 'classes'
     foreach ($name in $expected) {
         $file = Join-Path $classesDir ('cn/dsh/watch/' + $name + '.class')

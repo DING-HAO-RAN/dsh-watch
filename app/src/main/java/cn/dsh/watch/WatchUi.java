@@ -433,6 +433,9 @@ final class WatchUi {
         LinearLayout wrapper = new LinearLayout(activity);
         wrapper.setOrientation(LinearLayout.VERTICAL);
         TextView view = text(body, 13, fromUser ? ON_ACCENT : FG);
+        if (body instanceof android.text.Spanned && ((android.text.Spanned) body)
+                .getSpans(0, body.length(), android.text.style.ClickableSpan.class).length > 0)
+            view.setMovementMethod(android.text.method.LinkMovementMethod.getInstance());
         view.setPadding(dp(11), dp(9), dp(11), dp(9));
         view.setBackground(bubbleBackground(fromUser));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
